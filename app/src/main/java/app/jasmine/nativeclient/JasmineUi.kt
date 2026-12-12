@@ -315,7 +315,7 @@ internal enum class JasmineGlyph {
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Download, DownloadBatch, ChapterList, Info,
     FolderManage, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
-    CalendarTime, SortOrder, Star, Refresh, Check,
+    CalendarTime, SortOrder, Star, Refresh, Check, CategoryGrid,
 }
 
 internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
@@ -470,6 +470,9 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
             JasmineGlyph.ReadOffline -> {
                 shape(12f to 7f, 8f to 5.5f, 3.5f to 5.5f, 3.5f to 18f, 8f to 18f, 12f to 19.5f,
                     16f to 18f, 20.5f to 18f, 20.5f to 5.5f, 16f to 5.5f, 12f to 7f, 12f to 19.5f)
+            }
+            JasmineGlyph.CategoryGrid -> {
+                for (x in listOf(4f, 13f)) for (y in listOf(4f, 13f)) box(x, y, 7f, 7f, 1.5f)
             }
             JasmineGlyph.ChapterList -> {
                 for (y in listOf(6f, 12f, 18f)) {

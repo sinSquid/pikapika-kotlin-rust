@@ -14,7 +14,7 @@ android {
     ndkVersion = androidNdkVersion
 
     defaultConfig {
-        applicationId = "app.jasmine.nativeclient"
+        applicationId = "app.pikapika.jasmineport"
         minSdk = minimumAndroidSdk
         targetSdk = 36
         versionCode = 1
@@ -57,6 +57,8 @@ val buildRust by tasks.registering(Exec::class) {
     group = "build"
     description = "Build the Jasmine Rust core for Android arm64."
     inputs.dir(coreDirectory.dir("src"))
+    inputs.dir(rootProject.layout.projectDirectory.dir("pica-core/src"))
+    inputs.file(rootProject.layout.projectDirectory.file("pica-core/Cargo.toml"))
     inputs.files(coreDirectory.file("Cargo.toml"), coreDirectory.file("Cargo.lock"))
     inputs.file(rootProject.layout.projectDirectory.file("rust-toolchain.toml"))
     inputs.property("androidNdkVersion", androidNdkVersion)

@@ -68,7 +68,7 @@ internal class AccountSession private constructor(val uid: Long, val username: S
                 val json = JSONObject(it)
                 val uid = json.getLong("uid")
                 val username = json.getString("username")
-                if (uid <= 0 || username.isBlank() || (json.optJSONObject("cookie_jar") == null && json.optString("cookies").isBlank())) null
+                if (uid <= 0 || username.isBlank() || (json.optString("pica_token").isBlank() && json.optJSONObject("cookie_jar") == null && json.optString("cookies").isBlank())) null
                 else AccountSession(uid, username, json)
             }.getOrNull()
         }
@@ -82,6 +82,7 @@ internal fun AccountDialog(
     login: suspend (String, String) -> Unit,
     logout: suspend () -> Unit,
     reauthenticate: Boolean = false,
+    gateway: ReaderGateway,
 ) {
     var username by remember(session, reauthenticate) {
         mutableStateOf(if (reauthenticate) session?.username.orEmpty() else "")
@@ -118,7 +119,7 @@ internal fun AccountDialog(
     }
 
     JasmineDialog(
-        title = if (switching) "登录" else "JM 账号",
+        title = if (switching) "登录" else "Pika 账号",
         settingsWidth = true,
         onDismissRequest = onClose,
         dismissEnabled = !busy,
@@ -172,6 +173,7 @@ internal fun AccountDialog(
         }
 
         if (switching) {
+            PikaAccountRecovery(gateway)
             SettingsGlassButton("登录", busy, "正在登录", canLogin,
                 Modifier.align(Alignment.CenterHorizontally).fillMaxWidth(0.80f).padding(top = 4.dp), ::submit)
             if (session != null) {
@@ -187,6 +189,7 @@ internal fun AccountDialog(
                 ) { Text("取消切换") }
             }
         } else {
+            PikaProfile(gateway)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
                     enabled = !busy,

@@ -223,7 +223,8 @@ class MainActivity : ComponentActivity() {
                     loginStatus = LoginStatus.ReadFailed
                     return@LaunchedEffect
                 }
-                val matchesRoute = cachedAccount?.payload?.optString("origin")?.trimEnd('/') ==
+                val matchesRoute = !cachedAccount?.payload?.optString("pica_token").isNullOrEmpty() ||
+                    cachedAccount?.payload?.optString("origin")?.trimEnd('/') ==
                     (fixtureApi ?: network.origin(NetworkRoute.Api)).trimEnd('/')
                 account = cachedAccount.takeIf { matchesRoute }
                 loginStatus = when {
@@ -337,7 +338,7 @@ class MainActivity : ComponentActivity() {
                             account = null
                             loginStatus = LoginStatus.SignedOut
                             showAccount = false
-                        }, reauthenticate = reauthenticateFavorites || loginStatus == LoginStatus.Expired)
+                        }, reauthenticate = reauthenticateFavorites || loginStatus == LoginStatus.Expired, gateway=reader)
                     }
                 }
             }
@@ -403,6 +404,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var job by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
+    var showingPikaShelf by remember { mutableStateOf(false) }
     var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
     val checkIn = rememberDailyCheckIn(gateway, account.takeIf { loginStatus == LoginStatus.Authenticated },
         preferences, lifecycle, tab == MainTab.Settings)
@@ -711,6 +713,11 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     } }
     if (manageFolders) FavoriteFolderManager(favorites.folders, { manageFolders = false }, favorites::manageFolder)
 
+    if(showingPikaShelf && account!=null) PikaShelf(account.uid,gateway,{showingPikaShelf=false},
+        open={id->openWork(id)}, search={tag->
+            tab=MainTab.Discover
+            catalog.submit(CatalogQuery.Search(tag,3,catalog.query.order))
+        })
     BackHandler(readerJob != null || transition != null || album != null || tab != MainTab.Discover || busy, onBack = ::back)
     val selectedAlbum = album
     val overview = selectedAlbum == null
@@ -794,6 +801,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }
                             }
                         }
+                        if(account!=null) TextButton(onClick={showingPikaShelf=true}) { Text("标签与订阅") }
                         HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
                         if (showFavorites) {
                             CatalogScreen(favorites, gateway, canOpen = !busy, bottomPadding = navigationHeight,
@@ -848,7 +856,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             submitDownload { downloads.enqueue(account?.uid, selectedAlbum, chapters) }
                         }, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
                             load { moveFolders = selectedAlbum.id to gateway.catalog(CatalogQuery.Favorites(), 1).folders }
-                        }, onSearchTerm = { term, field ->
+                        }, onRelated = { id -> openWork(id) }, onSearchTerm = { term, field ->
                             albumUiState.removeState(selectedAlbum.id)
                             album = null
                             tab = MainTab.Discover
@@ -881,6 +889,15 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             }
                             item {
                                 SettingsGroup("阅读与外观") {
+                                    var quality by remember { mutableStateOf(PikaApplication.quality()) }
+                                    Row(Modifier.fillMaxWidth().padding(horizontal=12.dp), verticalAlignment=Alignment.CenterVertically) {
+                                        Text("Pika 图片画质",Modifier.weight(1f))
+                                        JasmineSelect(listOf("original" to "原图","high" to "高","medium" to "中","low" to "低"),
+                                            quality,plain=true,enabled=!busy,spacing=JasmineSelectSpacing.Compact) {
+                                            quality=it
+                                            PikaApplication.setQuality(it)
+                                        }
+                                    }
                                     SettingsRow("外观与阅读偏好", "${display.theme.label} · ${display.layout.label}",
                                         JasmineGlyph.Settings, !busy, onClick = onDisplaySettings)
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)

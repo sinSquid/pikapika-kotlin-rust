@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Arrangement
@@ -352,6 +354,11 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
     openingAlbum: Long? = null, statusBarInset: Dp = 0.dp,
     onOpen: (Long, () -> Unit) -> Unit) {
+    var showingPika by remember { mutableStateOf(false) }
+    if(showingPika) PikaDiscover(gateway,{showingPika=false}) { id ->
+        showingPika=false
+        onOpen(id) {}
+    }
     val weeklyControls = if (onSearch != null) state.weekly else null
     var filterMenu by remember(state) { mutableStateOf<JasmineGlyph?>(null) }
     val search = state.query as? CatalogQuery.Search
@@ -367,72 +374,99 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
         if (favorites == null && onSearch != null) {
             val categoryScroll = rememberScrollState()
             val background = MaterialTheme.colorScheme.surface
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                    .padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
-                // The search icon's 48 dp target adds 6 dp around its visible button.
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Crossfade(
-                    targetState = state.directory == null && !state.directoryFailed,
-                    animationSpec = tween(150),
-                    modifier = Modifier.weight(1f).drawWithCache {
-                        val fadeWidth = 14.dp.toPx().coerceAtMost(size.width)
-                        val rtl = layoutDirection == LayoutDirection.Rtl
-                        val left = if (rtl) 0f else size.width - fadeWidth
-                        val right = left + fadeWidth
-                        val tint = background.copy(alpha = 0.93f)
-                        val clear = background.copy(alpha = 0f)
-                        val fade = Brush.horizontalGradient(
-                            colors = if (rtl) listOf(tint, clear) else listOf(clear, tint),
-                            startX = left,
-                            endX = right,
-                        )
-                        onDrawWithContent {
-                            drawContent()
-                            if (categoryScroll.canScrollForward && fadeWidth > 0f) {
-                                drawRect(fade, Offset(left, 0f), Size(fadeWidth, size.height))
-                            }
-                        }
-                    },
-                    label = "Category loading",
-                ) { loading ->
-                    if (loading) {
-                        DiscoverCategorySkeleton()
-                    } else if (state.directoryFailed && state.directory?.categories.isNullOrEmpty()) {
-                        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                            JasmineRetryButton("分类", onRetry = state::refreshDirectory)
-                        }
-                    } else {
-                        Row(
-                            Modifier.heightIn(min = 48.dp).horizontalScroll(categoryScroll).selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(discoverCategorySpacing),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            for ((value, title) in state.directory?.categories.orEmpty()) {
-                                key(value) {
-                                    val selected = state.query is CatalogQuery.Browse && browse.category == value
-                                    DiscoverCategoryTab(categoryId = value, label = title, selected = selected, onClick = {
-                                        if (!selected) {
-                                            state.submit(browse.copy(category = value))
-                                        }
-                                    })
+            var showCategoryPanel by remember(state) { mutableStateOf(false) }
+            val selectedCategory = browse.category.takeIf { state.query is CatalogQuery.Browse }
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val panelWidth = maxWidth * 0.8f
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                        .padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
+                    // The search icon's 48 dp target adds 6 dp around its visible button.
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DiscoverControlIcon(JasmineGlyph.CategoryGrid, "选择分类", active = showCategoryPanel) {
+                        filterMenu = null
+                        showCategoryPanel = !showCategoryPanel
+                    }
+                    Crossfade(
+                        targetState = state.directory == null && !state.directoryFailed,
+                        animationSpec = tween(150),
+                        modifier = Modifier.weight(1f).drawWithCache {
+                            val fadeWidth = 14.dp.toPx().coerceAtMost(size.width)
+                            val rtl = layoutDirection == LayoutDirection.Rtl
+                            val left = if (rtl) 0f else size.width - fadeWidth
+                            val right = left + fadeWidth
+                            val tint = background.copy(alpha = 0.93f)
+                            val clear = background.copy(alpha = 0f)
+                            val fade = Brush.horizontalGradient(
+                                colors = if (rtl) listOf(tint, clear) else listOf(clear, tint),
+                                startX = left,
+                                endX = right,
+                            )
+                            onDrawWithContent {
+                                drawContent()
+                                if (categoryScroll.canScrollForward && fadeWidth > 0f) {
+                                    drawRect(fade, Offset(left, 0f), Size(fadeWidth, size.height))
                                 }
                             }
-                            if (state.directoryFailed) {
+                        },
+                        label = "Category loading",
+                    ) { loading ->
+                        if (loading) {
+                            DiscoverCategorySkeleton()
+                        } else if (state.directoryFailed && state.directory?.categories.isNullOrEmpty()) {
+                            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
                                 JasmineRetryButton("分类", onRetry = state::refreshDirectory)
-                            } else if (state.directoryLoading && !state.directory?.categories.isNullOrEmpty()) {
-                                Box(Modifier.heightIn(min = 48.dp).widthIn(min = 60.dp), contentAlignment = Alignment.Center) {
-                                    JasmineLoadingLine("正在刷新分类")
+                            }
+                        } else {
+                            Row(
+                                Modifier.heightIn(min = 48.dp).horizontalScroll(categoryScroll).selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(discoverCategorySpacing),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                for ((value, title) in state.directory?.categories.orEmpty()) {
+                                    key(value) {
+                                        val selected = state.query is CatalogQuery.Browse && browse.category == value
+                                        val reveal = remember { BringIntoViewRequester() }
+                                        LaunchedEffect(selected) {
+                                            if (selected) reveal.bringIntoView()
+                                        }
+                                        Box(Modifier.bringIntoViewRequester(reveal)) {
+                                            DiscoverCategoryTab(categoryId = value, label = title, selected = selected, onClick = {
+                                                if (!selected) state.submit(browse.copy(category = value))
+                                            })
+                                        }
+                                    }
                                 }
-                            } else if (state.directory?.categories.isNullOrEmpty()) {
-                                Text("暂无分类")
+                                if (state.directoryFailed) {
+                                    JasmineRetryButton("分类", onRetry = state::refreshDirectory)
+                                } else if (state.directoryLoading && !state.directory?.categories.isNullOrEmpty()) {
+                                    Box(Modifier.heightIn(min = 48.dp).widthIn(min = 60.dp), contentAlignment = Alignment.Center) {
+                                        JasmineLoadingLine("正在刷新分类")
+                                    }
+                                } else if (state.directory?.categories.isNullOrEmpty()) {
+                                    Text("暂无分类")
+                                }
                             }
                         }
                     }
+                    DiscoverSearchButton(onSearch)
                 }
-                DiscoverSearchButton(onSearch)
+                if (showCategoryPanel) {
+                    CategoryPanel(
+                        width = panelWidth,
+                        categories = state.directory?.categories.orEmpty(),
+                        selected = selectedCategory,
+                        loading = state.directoryLoading,
+                        failed = state.directoryFailed,
+                        onRetry = state::refreshDirectory,
+                        onDismiss = { showCategoryPanel = false },
+                    ) { value ->
+                        showCategoryPanel = false
+                        if (selectedCategory != value) state.submit(browse.copy(category = value))
+                    }
+                }
             }
             HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
         }
@@ -469,7 +503,8 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 }
                 Spacer(Modifier.weight(1f))
                 if (weeklyControls != null) {
-                    DiscoverControlIcon(JasmineGlyph.Star, "每周必看", onClick = weeklyControls::open)
+                    DiscoverControlIcon(JasmineGlyph.Star, "排行榜", onClick = weeklyControls::open)
+                    DiscoverControlIcon(JasmineGlyph.Discover,"随机、合集与游戏",onClick={showingPika=true})
                 }
             }
         }

@@ -45,15 +45,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.net.URI
 
 private data class CommentLine(val id: Long?, val user: String, val username: String, val avatar: String, val text: String, val depth: Int, val spoiler: Boolean)
-private const val websiteVerificationMessage = "网页线路要求浏览器验证。请使用可直接登录的官方网页线路。"
 
 @Composable
 internal fun Discussion(
@@ -69,22 +66,16 @@ internal fun Discussion(
     var failed by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<CommentLine?>(null) }
-    var website by remember { mutableStateOf("https://18comic.vip") }
-    var username by remember { mutableStateOf(account?.username.orEmpty()) }
-    var password by remember { mutableStateOf("") }
-    var webSession by remember { mutableStateOf<JSONObject?>(null) }
-    var login by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun sendComment() {
-        val session = webSession
-        if (session == null) { login = true; return }
+        if (account == null) return
         if (sending) return
         sending = true
         onPostingChanged(true)
         scope.launch {
             try {
-                gateway.publishComment(website.trim(), session, album, draft, reply?.id, reply?.username.orEmpty())
+                gateway.publishComment(album, draft, reply?.id)
                 draft = ""
                 reply = null
                 rows = emptyList()
@@ -92,8 +83,7 @@ internal fun Discussion(
                 attempt++
                 toast.show("已提交评论", ToastTone.Success)
             } catch (canceled: CancellationException) { throw canceled }
-            catch (_: WebsiteVerificationRequired) { toast.show(websiteVerificationMessage, ToastTone.Failure); webSession = null }
-            catch (_: Exception) { toast.show("提交失败，请检查网页线路或重新登录。", ToastTone.Failure); webSession = null }
+            catch (_: Exception) { toast.show("提交失败，请检查网络或重新登录。", ToastTone.Failure) }
             finally {
                 sending = false
                 onPostingChanged(false)
@@ -158,7 +148,7 @@ internal fun Discussion(
                         OutlinedTextField(draft, { draft = it.take(3000) }, modifier = Modifier.fillMaxWidth(),
                             label = { Text("评论内容") }, minLines = 1, maxLines = 3, enabled = !sending)
                         Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) {
-                            JasmineActionLabel("提交评论", sending && !login, "正在提交评论")
+                            JasmineActionLabel("提交评论", sending, "正在提交评论")
                         }
                     }
                 }
@@ -216,42 +206,6 @@ internal fun Discussion(
                     }
                 }
             }
-        }
-    }
-    if (login) {
-        val close = { login = false; password = "" }
-        JasmineDialog(
-            title = "登录网页端发表评论",
-            onDismissRequest = close,
-            dismissEnabled = !sending,
-            scrollable = true,
-            actions = { dismiss ->
-                TextButton(enabled = !sending, onClick = dismiss) { Text("取消") }
-                Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
-                    val valid = runCatching {
-                        URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
-                    }.getOrDefault(false)
-                    if (!valid) { toast.show("请输入 HTTPS 网页线路", ToastTone.Failure); return@Button }
-                    sending = true
-                    scope.launch {
-                        try {
-                            webSession = gateway.discussionLogin(website.trim(), username, password)
-                            login = false
-                            toast.show("网页端已登录，可以提交评论。", ToastTone.Success)
-                        } catch (canceled: CancellationException) { throw canceled }
-                        catch (_: WebsiteVerificationRequired) { toast.show(websiteVerificationMessage, ToastTone.Failure) }
-                        catch (_: Exception) { toast.show("网页登录失败，请检查线路或账号。", ToastTone.Failure) }
-                        finally { sending = false; password = "" }
-                    }
-                }) { JasmineActionLabel("登录网页端", sending, "正在登录网页端") }
-            },
-        ) {
-            OutlinedTextField(website, { website = it }, label = { Text("网页线路 HTTPS 地址") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(username, { username = it }, label = { Text("用户名") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
         }
     }
 }

@@ -24,7 +24,7 @@ import kotlin.concurrent.write
 
 internal data class ChapterLink(val id: Long, val title: String)
 internal data class Album(val id: Long, val title: String, val chapters: List<ChapterLink>, val favorite: Boolean?,
-    val authors: List<String>, val description: String, val tags: List<String>)
+    val authors: List<String>, val description: String, val tags: List<String>, val updated:String = "")
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
 internal data class PageLocation(val file: File, val width: Int, val height: Int) {
@@ -134,15 +134,8 @@ internal class ReaderGateway(
         invoke(JSONObject().put("method", "comments").put("album", album).put("page", page))
     }
 
-    suspend fun discussionLogin(website: String, username: String, password: String): JSONObject = withContext(background) {
-        invoke(JSONObject().put("method", "discussion_login").put("website", website)
-            .put("username", username).put("password", password), includeAccount = false)
-    }
-
-    suspend fun publishComment(website: String, discussion: JSONObject, album: Long, text: String, reply: Long?, author: String) = withContext(background) {
-        invoke(JSONObject().put("method", "publish_comment").put("website", website)
-            .put("web_session", discussion).put("album", album).put("text", text).put("reply", reply).put("author", author),
-            includeAccount = false)
+    suspend fun publishComment(album: Long, text: String, reply: Long?) = withContext(background) {
+        invoke(JSONObject().put("method", "publish_comment").put("album", album).put("text", text).put("reply", reply))
     }
 
     suspend fun dailyCheckInStatus(day: Int): Boolean = withContext(background) {
@@ -151,6 +144,10 @@ internal class ReaderGateway(
 
     suspend fun checkIn(day: Int): String = withContext(background) {
         invoke(JSONObject().put("method", "check_in").put("day", day)).getString("message")
+    }
+
+    suspend fun pica(action:JSONObject, authenticated:Boolean=true):Any = withContext(background) {
+        invoke(JSONObject().put("method","pica_extra").put("request",action),includeAccount=authenticated).get("value")
     }
 
     suspend fun login(username: String, password: String): AccountSession = withContext(background) {
@@ -216,6 +213,7 @@ internal class ReaderGateway(
             data.getJSONArray("authors").let { List(it.length()) { index -> it.getString(index) } },
             if (data.isNull("description")) "" else data.getString("description"),
             data.getJSONArray("tags").let { List(it.length()) { index -> it.getString(index) } },
+            data.optString("updated"),
         )
     }
 
@@ -278,12 +276,12 @@ internal class ReaderGateway(
     fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, ::decodePage)
 
     suspend fun downloadPage(chapter: Chapter, index: Int, root: File): PageLocation = withContext(Dispatchers.IO) {
-        fetch(chapter, index, root)
+        fetch(chapter, index, root, offline = true)
     }
 
-    private fun fetch(chapter: Chapter, index: Int, directory: File): PageLocation {
+    private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false): PageLocation {
         val data = invoke(JSONObject().put("method", "page").put("chapter", chapter.payload)
-            .put("index", index).put("cache", directory.absolutePath))
+            .put("index", index).put("cache", directory.absolutePath).put("offline", offline))
         return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"))
     }
 
@@ -426,6 +424,8 @@ internal class ReaderGateway(
 
     private fun perform(request: JSONObject, snapshot: SessionVault.Request?, onTiming: ((JSONObject?) -> Unit)?): JSONObject {
         if (snapshot != null) request.put("session", snapshot.payload)
+        request.put("pica_index", PikaApplication.idFile.absolutePath)
+        if (request.optString("method") == "chapter") request.put("quality", PikaApplication.quality())
         val response = NativeCore.request(request.toString()) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
         if (snapshot != null) SessionVault.accept(snapshot, parsed)

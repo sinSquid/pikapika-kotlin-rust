@@ -292,6 +292,11 @@ fn response_for(input: &str) -> Value {
     if input.len() > 1024 * 1024 {
         return json!({"error": "request too large"});
     }
+    if let Ok(value) = serde_json::from_str::<Value>(input) {
+        if let Some(path) = value.get("pica_index").and_then(Value::as_str) {
+            return crate::pica::respond(&value, Path::new(path));
+        }
+    }
     let Ok(request) = serde_json::from_str::<Request>(input) else {
         return json!({"error": "invalid request"});
     };

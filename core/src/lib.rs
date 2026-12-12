@@ -2,6 +2,8 @@ pub mod reader;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod pica;
 
 /// Version of the interface used by the Android application.
 pub fn interface_version() -> i32 {

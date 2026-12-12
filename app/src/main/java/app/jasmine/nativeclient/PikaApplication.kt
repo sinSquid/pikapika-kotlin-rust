@@ -1,0 +1,32 @@
+package app.jasmine.nativeclient
+
+import android.app.Application
+import java.io.File
+
+class PikaApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        prefs = getSharedPreferences("pika_reader", MODE_PRIVATE)
+        idFile = filesDir.resolve("pica-ids.json")
+    }
+
+    internal companion object {
+        private lateinit var prefs: android.content.SharedPreferences
+
+        fun quality(): String = prefs.getString("quality", "original") ?: "original"
+
+        fun setQuality(value: String) {
+            prefs.edit().putString("quality", value).apply()
+        }
+
+        fun shelf(account: Long, kind: String) =
+            org.json.JSONObject(prefs.getString("$account:$kind", "{}") ?: "{}")
+
+        fun saveShelf(account: Long, kind: String, data: org.json.JSONObject) {
+            prefs.edit().putString("$account:$kind", data.toString()).apply()
+        }
+
+        lateinit var idFile: File
+            private set
+    }
+}

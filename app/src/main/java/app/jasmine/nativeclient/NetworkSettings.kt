@@ -47,15 +47,8 @@ import java.net.URI
 import java.util.Locale
 
 internal enum class NetworkRoute(val title: String, val defaultOrigin: String, val initialHosts: List<String>) {
-    Api("API 线路", "https://www.cdngwc.net", listOf(
-        "www.cdnutc.cc", "www.cdnbtd.cc", "www.cdngwc.net", "www.cdngwc.club",
-    )),
-    Images("图源线路", "https://cdn-msp.jmdanjonproxy.vip", listOf(
-        "cdn-msp.jmdanjonproxy.vip", "cdn-msp2.jmdanjonproxy.vip", "cdn-msp3.jmdanjonproxy.vip",
-        "cdn-msp12.jmdanjonproxy.xyz", "cdn-msp.jmapiproxy1.cc", "cdn-msp.jmapiproxy3.cc",
-        "cdn-msp2.jmapiproxy1.cc", "cdn-msp2.jmapiproxy3.cc", "cdn-msp3.jmapiproxy3.cc",
-        "tencent.jmdanjonproxy.xyz",
-    ));
+    Api("API 线路", "https://picaapi.picacomic.com", listOf("picaapi.picacomic.com")),
+    Images("图源线路", "https://storage1.picacomic.com", listOf("storage1.picacomic.com", "storage-b.picacomic.com"));
 
     val key: String get() = name.lowercase(Locale.ROOT)
 }

@@ -7,6 +7,7 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pikapika-core = { path = "../pica-core" }
 cookie_store = { version = "0.22", default-features = false, features = ["serde"] }
 aes = "0.8"
 base64 = "0.22"

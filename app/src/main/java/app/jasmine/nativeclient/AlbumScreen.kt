@@ -89,7 +89,13 @@ internal fun AlbumScreen(
     onFavorite: () -> Unit,
     onMove: () -> Unit,
     onSearchTerm: (String, Int) -> Unit,
+    onRelated: (Long) -> Unit,
 ) {
+    var showingRelated by remember(album.id) { mutableStateOf(false) }
+    if(showingRelated) PikaDiscover(gateway,{showingRelated=false},related=album.id) {
+        showingRelated=false
+        onRelated(it)
+    }
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
@@ -186,6 +192,8 @@ internal fun AlbumScreen(
                         }
                     }
                 }
+                TextButton(enabled=enabled,onClick={showingRelated=true}) { Text("相关推荐") }
+                PikaShelfActions(album,account)
                 val compactPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(

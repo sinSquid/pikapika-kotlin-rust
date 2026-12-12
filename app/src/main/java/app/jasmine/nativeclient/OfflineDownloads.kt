@@ -4,11 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -182,12 +180,12 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
 
     fun delete(key: DownloadKey, root: File) {
         val album = root.resolve(key.account.toString()).resolve(key.album.toString()).canonicalFile
-        check(album.toPath().startsWith(root.canonicalFile.toPath()))
+        check(album.path.startsWith(root.canonicalFile.path.trimEnd(File.separatorChar) + File.separator))
         val chapter = album.resolve(key.chapter.toString())
         if (chapter.exists()) check(chapter.deleteRecursively())
         for (location in pages(key).values) {
             val file = location.file.canonicalFile
-            if (file.toPath().startsWith(album.toPath()) && file.isFile) check(file.delete())
+            if (file.path.startsWith(album.path + File.separator) && file.isFile) check(file.delete())
         }
         if (album.list()?.isEmpty() == true) album.delete()
 
@@ -284,7 +282,6 @@ private fun enqueueChapter(
         .build()
     val work = OneTimeWorkRequestBuilder<ChapterDownloadWorker>()
         .setInputData(input)
-        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
         .build()
     workManager.enqueueUniqueWork(key.workName, policy, work).result.get()
 }
@@ -364,7 +361,7 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         val session = if (account == 0L) null else try { SessionVault.load(preferences) }
                         catch (_: SessionVault.ReadFailure) { return@withLock Result.retry() }
                         if ((session?.uid ?: 0L) != account ||
-                            (session != null && session.payload.optString("origin").trimEnd('/') !=
+                            (session != null && session.payload.optString("pica_token").isEmpty() && session.payload.optString("origin").trimEnd('/') !=
                                 (inputData.getString("fixtureApi") ?: settings.origin(NetworkRoute.Api)).trimEnd('/')) ||
                             settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
                         ) {
@@ -392,6 +389,12 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         store.state(key, "ready")
                     } catch (canceled: CancellationException) {
                         throw canceled
+                    } catch (failure: ApiFailure) {
+                        if ((failure.retryable || failure.kind == "network" || failure.rateLimited || (failure.code ?: 0L) in 500L..599L) && runAttemptCount < 3) {
+                            store.state(key, "queued")
+                            return@withLock Result.retry()
+                        }
+                        store.state(key, "failed")
                     } catch (_: Exception) {
                         store.state(key, "failed")
                     }
