@@ -50,7 +50,7 @@ internal fun ShelfIconButton(icon: JasmineGlyph, description: String, enabled: B
 
 @Composable
 internal fun FavoriteFolderManager(
-    folders: List<Pair<Long, String>>, close: () -> Unit,
+    directory: FavoriteDirectory, load: suspend () -> Unit, close: () -> Unit,
     update: suspend (String, Long?, String?) -> Long?,
 ) {
     var creating by remember { mutableStateOf(false) }
@@ -59,11 +59,26 @@ internal fun FavoriteFolderManager(
     var name by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var createdId by remember { mutableStateOf<Long?>(null) }
+    val folders = directory.folders.orEmpty()
     val listed = remember(folders) { folders.filter { it.first > 0 }.distinctBy { it.first } }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val toast = remember { JasmineToastState() }
     val keyboard = LocalSoftwareKeyboardController.current
+
+    fun refresh() {
+        scope.launch {
+            try { load() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { toast.show("收藏夹加载失败，请重试", ToastTone.Failure) }
+        }
+    }
+    LaunchedEffect(directory) {
+        try { load() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { toast.show("收藏夹加载失败，请重试", ToastTone.Failure) }
+    }
+    val canEdit = !busy && directory.folders != null && !directory.loading
 
     fun act(operation: String, id: Long?, text: String?) {
         if (busy) return
@@ -148,17 +163,18 @@ internal fun FavoriteFolderManager(
                     }
                 } else {
                     Spacer(Modifier.weight(1f))
-                    ShelfIconButton(JasmineGlyph.FolderAdd, "新建收藏夹", !busy) { creating = true; name = "" }
+                    ShelfIconButton(JasmineGlyph.FolderAdd, "新建收藏夹", canEdit) { creating = true; name = "" }
                 }
             }
+            FolderDirectoryStatus(directory, ::refresh)
             LazyColumn(state = listState, modifier = Modifier.heightIn(max = 300.dp)) {
                 items(listed, key = { it.first }) { folder ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(folder.second, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        ShelfIconButton(JasmineGlyph.Edit, "改名 ${folder.second}", !busy && !creating) {
+                        ShelfIconButton(JasmineGlyph.Edit, "改名 ${folder.second}", canEdit && !creating) {
                             editing = folder; name = folder.second
                         }
-                        ShelfIconButton(JasmineGlyph.Trash, "删除 ${folder.second}", !busy && !creating, LocalActionIconColors.current.delete) { removing = folder }
+                        ShelfIconButton(JasmineGlyph.Trash, "删除 ${folder.second}", canEdit && !creating, LocalActionIconColors.current.delete) { removing = folder }
                     }
                 }
             }
@@ -167,19 +183,78 @@ internal fun FavoriteFolderManager(
 }
 
 @Composable
-internal fun FavoriteMoveDialog(folders: List<Pair<Long, String>>, close: () -> Unit, move: (Long) -> Unit) {
+internal fun FavoriteMoveDialog(
+    directory: FavoriteDirectory,
+    load: suspend () -> Unit,
+    close: () -> Unit,
+    move: suspend (Long) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val toast = remember { JasmineToastState() }
+    var moving by remember { mutableStateOf<Long?>(null) }
+
+    fun refresh() {
+        scope.launch {
+            try { load() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { toast.show("收藏夹加载失败，请重试", ToastTone.Failure) }
+        }
+    }
+    LaunchedEffect(directory) {
+        try { load() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { toast.show("收藏夹加载失败，请重试", ToastTone.Failure) }
+    }
     JasmineModal(
         onDismissRequest = close,
+        dismissEnabled = moving == null,
         layout = ModalLayout(width = ModalSize.Fraction(0.85f), height = ModalSize.Fixed(350.dp),
             maxWidth = null, maxHeight = null, contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp)),
         dismissLabel = "关闭收藏夹选择",
-    ) {
-        LazyColumn(Modifier.fillMaxWidth()) {
-            items((listOf(0L to "默认收藏夹") + folders).distinctBy { it.first }, key = { it.first }) { (folder, name) ->
-                TextButton(onClick = { move(folder) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                    Text(name, Modifier.fillMaxWidth(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        overlay = { JasmineToastHost(toast, abovePanel = true) },
+    ) { dismiss ->
+        FolderDirectoryStatus(directory, ::refresh)
+        val folders = directory.folders
+        if (folders != null) {
+            LazyColumn(Modifier.fillMaxWidth()) {
+                items((listOf(0L to "默认收藏夹") + folders).distinctBy { it.first }, key = { it.first }) { (folder, name) ->
+                    TextButton(
+                        enabled = moving == null,
+                        onClick = {
+                            if (moving != null) return@TextButton
+                            moving = folder
+                            scope.launch {
+                                try { move(folder); dismiss() }
+                                catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { toast.show("移动失败，请重试", ToastTone.Failure) }
+                                finally { moving = null }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        JasmineActionLabel(name, moving == folder, "正在移动到$name")
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FolderDirectoryStatus(directory: FavoriteDirectory, retry: () -> Unit) {
+    if (directory.folders != null) {
+        if (directory.failed && !directory.loading) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                JasmineRetryIcon("刷新收藏夹目录", onRetry = retry)
+            }
+        }
+        return
+    }
+    Box(Modifier.fillMaxWidth().heightIn(min = 72.dp), contentAlignment = Alignment.Center) {
+        if (directory.failed && !directory.loading) {
+            JasmineRetryIcon("重新加载收藏夹", onRetry = retry)
+        } else {
+            JasmineLoadingDots("正在加载收藏夹")
         }
     }
 }

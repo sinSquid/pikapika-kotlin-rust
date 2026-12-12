@@ -139,6 +139,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.job
 import kotlinx.coroutines.Job
@@ -506,6 +507,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     LaunchedEffect(readerEntry == null) { if (readerEntry == null) maintenance.automatic() }
     var transition by remember { mutableStateOf<ReaderTransition?>(null) }
     var readerJob by remember { mutableStateOf<Job?>(null) }
+    var entryLoadingFrame by remember { mutableStateOf<CompletableDeferred<Long>?>(null) }
     var awaitingReaderDraw by remember { mutableStateOf<ReadingEntry?>(null) }
     var browserFrame by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var viewportWidth by remember { mutableIntStateOf(0) }
@@ -513,6 +515,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var openingPosition by remember { mutableStateOf<ReadingPosition?>(null) }
     var historyRefresh by remember { mutableIntStateOf(0) }
     val outgoingOpacity = remember { Animatable(1f) }
+    val entryLoadingOpacity = remember { Animatable(1f) }
     var recent by remember { mutableStateOf<ReadingPosition?>(null) }
     var albumPosition by remember { mutableStateOf<ReadingPosition?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -535,7 +538,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var showFavorites by remember { mutableStateOf(reopenFavorites) }
     var manageFolders by remember { mutableStateOf(false) }
     var openingFavorite by remember { mutableStateOf<Long?>(null) }
-    var moveFolders by remember { mutableStateOf<Pair<Long, List<Pair<Long, String>>>?>(null) }
+    var moveFolders by remember { mutableStateOf<Long?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var postingComment by remember { mutableStateOf(false) }
     val albumUiState = rememberSaveableStateHolder()
@@ -786,18 +789,38 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         val owner = coroutineContext.job
         readerJob = owner
         try {
-            val openedAt = SystemClock.elapsedRealtime()
-            val (source, page) = resolve()
-            val entry = prepareEntry(source, page, viewportWidth.coerceAtLeast(1), openedAt)
-            outgoingOpacity.snapTo(1f)
-            transition = ReaderTransition.Entering
-            readerEntry = entry
-            if (withTimeoutOrNull(2500) { entry.firstFrame.await() } == null) error("Reader did not draw its first page")
-            withFrameNanos { }
-            onReadingChanged(true)
-            outgoingOpacity.animateTo(0f, tween(readerTransitionMillis))
-            transition = ReaderTransition.Reading
+            coroutineScope {
+                val loadingFrame = CompletableDeferred<Long>()
+                val showLoading = launch {
+                    delay(readerEntryLoadingDelayMillis)
+                    entryLoadingFrame = loadingFrame
+                }
+                val openedAt = SystemClock.elapsedRealtime()
+                outgoingOpacity.snapTo(1f)
+                entryLoadingOpacity.snapTo(1f)
+                val (source, page) = resolve()
+                val entry = prepareEntry(source, page, viewportWidth.coerceAtLeast(1), openedAt)
+                transition = ReaderTransition.Entering
+                readerEntry = entry
+                if (withTimeoutOrNull(2500) { entry.firstFrame.await() } == null) error("Reader did not draw its first page")
+                showLoading.cancel()
+                if (loadingFrame.isCompleted) {
+                    val elapsed = SystemClock.elapsedRealtime() - loadingFrame.await()
+                    delay((readerEntryLoadingMinimumMillis - elapsed).coerceAtLeast(0L))
+                } else {
+                    entryLoadingFrame = null
+                }
+                withFrameNanos { }
+                onReadingChanged(true)
+                if (entryLoadingFrame != null) launch {
+                    entryLoadingOpacity.animateTo(0f, tween(readerEntryLoadingFadeMillis))
+                    entryLoadingFrame = null
+                }
+                outgoingOpacity.animateTo(0f, tween(readerTransitionMillis))
+                transition = ReaderTransition.Reading
+            }
         } finally {
+            entryLoadingFrame = null
             if (transition == ReaderTransition.Entering) {
                 readerEntry = null
                 transition = null
@@ -879,15 +902,17 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         enterReader { ReadingSource.Online(work, target.id, fetchEntryChapter(work.id, target.id)) to 0 }
     }
 
-    moveFolders?.let { (albumId, folders) -> FavoriteMoveDialog(folders, { moveFolders = null }) { folder ->
-        moveFolders = null
-        load {
+    moveFolders?.let { albumId ->
+        FavoriteMoveDialog(gateway.favoriteDirectory, gateway::loadFavoriteDirectory, { moveFolders = null }) { folder ->
             gateway.manageFolder("move", folder = folder, album = albumId)
-            favorites.submit(favorites.query)
+            favoritesNeedRefresh = true
             toast.show("已移动收藏", ToastTone.Success)
         }
-    } }
-    if (manageFolders) FavoriteFolderManager(favorites.folders, { manageFolders = false }, favorites::manageFolder)
+    }
+    if (manageFolders) {
+        FavoriteFolderManager(gateway.favoriteDirectory, gateway::loadFavoriteDirectory,
+            { manageFolders = false }, favorites::manageFolder)
+    }
 
     if(showingPikaShelf && account!=null) PikaShelf(account.uid,gateway,{showingPikaShelf=false},
         open={id->openWork(id)}, search={tag->
@@ -1042,9 +1067,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }, onConfirmedDownload = { chapters ->
                             downloads.enqueue(account?.uid, selectedAlbum, chapters)
                         }, favoriteBusy = favoriteRequests[selectedAlbum.id] == true, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
-                            load { moveFolders = selectedAlbum.id to gateway.catalog(CatalogQuery.Favorites(), 1).folders }
+                            moveFolders = selectedAlbum.id
                         }, onLikeSynced = { liked, count ->
-                            if(album?.id==selectedAlbum.id) album=album?.copy(liked=liked,likesCount=count)
+                            if (album?.id == selectedAlbum.id) album = album?.copy(liked = liked, likesCount = count)
                         }, onSearchTerm = { term, field ->
                             albumUiState.removeState(selectedAlbum.id)
                             album = null
@@ -1261,7 +1286,19 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 }
             }
         }
-        JasminePageLoading(readerJob != null || awaitingReaderDraw != null)
+        val loadingFrame = entryLoadingFrame
+        val waitingInReader = transition == ReaderTransition.Reading &&
+            (readerJob != null || awaitingReaderDraw != null)
+        if (loadingFrame != null) {
+            JasminePageLoading(
+                Modifier.graphicsLayer { alpha = entryLoadingOpacity.value }.drawWithContent {
+                    drawContent()
+                    loadingFrame.complete(SystemClock.elapsedRealtime())
+                },
+            )
+        } else if (waitingInReader && loadingHasWaited(150)) {
+            JasminePageLoading()
+        }
         if (readerJob != null || awaitingReaderDraw != null || transition == ReaderTransition.Exiting) {
             Box(Modifier.fillMaxSize().zIndex(2f).pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -1279,6 +1316,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 }
 
 private const val readerTransitionMillis = 140
+private const val readerEntryLoadingDelayMillis = 120L
+private const val readerEntryLoadingMinimumMillis = 240L
+private const val readerEntryLoadingFadeMillis = 120
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1577,8 +1617,10 @@ private fun ChapterPages(source: Any, title: String,
         val progressLabel = "${visiblePage + 1}/$pageCount"
         val progressStyle = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
         val progressMeasurer = rememberTextMeasurer()
-        val progressSize = remember(progressMeasurer, progressStyle, density.density, density.fontScale) {
-            progressMeasurer.measure(AnnotatedString("9999/9999"), style = progressStyle, maxLines = 1).size
+        val progressDigits = pageCount.toString().length.coerceAtLeast(3)
+        val progressSize = remember(progressMeasurer, progressStyle, density.density, density.fontScale, progressDigits) {
+            val digits = "9".repeat(progressDigits)
+            progressMeasurer.measure(AnnotatedString("$digits/$digits"), style = progressStyle, maxLines = 1).size
         }
         val progressWidth = with(density) { progressSize.width.toDp() + 12.dp }
         val progressHeight = with(density) { progressSize.height.toDp() + 4.dp }

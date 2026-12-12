@@ -103,6 +103,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                 HistoryGroup.Viewed -> viewedState
                 HistoryGroup.Searches -> searchState
             }
+            val isScrolling = remember(listState) { { listState.isScrollInProgress } }
             LazyColumn(state = listState, contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding + 6.dp)) {
                 when (current) {
                     HistoryGroup.Reading -> items(data.positions, key = { "p${it.albumId}" }) { item ->
@@ -112,7 +113,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                             Box(Modifier.width(48.dp).height(CoverFormat.Small.height)
                                 .clickable(enabled = !saving, role = Role.Button) { onAlbum(item.albumId) }
                                 .semantics { contentDescription = "查看 ${item.albumTitle} 详情" }, contentAlignment = Alignment.Center) {
-                                HistoryCover(gateway, item.albumId)
+                                HistoryCover(gateway, item.albumId, isScrolling)
                             }
                             Box(
                                 Modifier.weight(1f).heightIn(min = 51.dp)
@@ -131,7 +132,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                         }) {
                             Row(Modifier.weight(1f).clickable(enabled = !saving) { onAlbum(item.id) }.padding(start = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                HistoryCover(gateway, item.id)
+                                HistoryCover(gateway, item.id, isScrolling)
                                 HistoryTitle(item.title, Modifier.weight(1f))
                             }
                         }
@@ -158,8 +159,13 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
 }
 
 @Composable
-private fun HistoryCover(gateway: ReaderGateway, id: Long) {
-    BookCover(id, gateway, Modifier, format = CoverFormat.Small, size = IntSize(160, 204))
+private fun HistoryCover(gateway: ReaderGateway, id: Long, isScrolling: () -> Boolean) {
+    val colors = MaterialTheme.colorScheme
+    BookCover(
+        id, gateway, format = CoverFormat.Small, size = IntSize(160, 204),
+        placeholderColor = colors.onSurface.copy(alpha = 0.06f),
+        fadeIn = true, fadeInMillis = 100, isScrolling = isScrolling,
+    )
 }
 
 @Composable

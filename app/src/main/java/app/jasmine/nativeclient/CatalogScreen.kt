@@ -143,8 +143,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     private val loadedItems = mutableStateListOf<CatalogItem>()
     private val loadedIds = mutableSetOf<Long>()
     val items: List<CatalogItem> get() = loadedItems
-    var folders by mutableStateOf<List<Pair<Long, String>>>(emptyList())
-        private set
+    val folders: List<Pair<Long, String>> get() = gateway.favoriteDirectory.folders.orEmpty()
     var loading by mutableStateOf(false)
         private set
     var failed by mutableStateOf(false)
@@ -206,28 +205,11 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     }
 
     suspend fun manageFolder(operation: String, folder: Long?, name: String?): Long? {
+        val previous = folders.map { it.first }.toSet()
         gateway.manageFolder(operation, folder, name)
         val current = query as CatalogQuery.Favorites
-        when (operation) {
-            "delete" -> {
-                folders = folders.filterNot { it.first == folder }
-                if (current.folder == folder) submit(current.copy(folder = 0L))
-            }
-            "rename" -> if (name != null) folders = folders.map { if (it.first == folder) it.first to name else it }
-            "add" -> {
-                val previous = folders.map { it.first }.toSet()
-                val refreshed = try {
-                    gateway.catalog(current.copy(folder = 0L), 1).folders
-                } catch (canceled: CancellationException) {
-                    throw canceled
-                } catch (_: Exception) {
-                    return null
-                }
-                folders = refreshed
-                return refreshed.firstOrNull { it.first > 0 && it.first !in previous && it.second == name }?.first
-            }
-        }
-        return null
+        if (operation == "delete" && current.folder == folder) submit(current.copy(folder = 0L))
+        return if (operation == "add") folders.firstOrNull { it.first > 0 && it.first !in previous && it.second == name }?.first else null
     }
 
     private data class SavedBrowse(val query: CatalogQuery.Browse, val items: List<CatalogItem>,
@@ -311,6 +293,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         val requestGeneration = generation
         val request = query
         val requestedPage = page
+        val folderRevision = gateway.favoriteDirectory.revision
         if (fromScroll && request is CatalogQuery.Browse &&
             (SystemClock.elapsedRealtime() < nextScrollFetchAt || gateway.browseOnCooldown())) return
         loading = true
@@ -323,7 +306,9 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 val newItems = result.items.filter { loadedIds.add(it.id) }
                 loadedItems.addAll(newItems)
                 if (request is CatalogQuery.Favorites && requestedPage == 1 &&
-                    (request.folder == 0L || result.folders.isNotEmpty())) folders = result.folders
+                    (request.folder == 0L || result.folders.isNotEmpty())) {
+                    gateway.favoriteDirectory.accept(result.folders, folderRevision)
+                }
                 received += result.items.size
                 val hasNewItems = newItems.isNotEmpty() || request is CatalogQuery.Favorites
                 hasMore = result.items.isNotEmpty() && hasNewItems &&

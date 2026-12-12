@@ -294,22 +294,21 @@ internal fun JasmineGlass(
 }
 
 @Composable
-internal fun JasminePageLoading(waiting: Boolean) {
-    if (!waiting || !loadingHasWaited(150)) return
+internal fun JasminePageLoading(modifier: Modifier = Modifier) {
     androidx.compose.ui.window.Popup(
         alignment = Alignment.Center,
         properties = androidx.compose.ui.window.PopupProperties(
             focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false,
         ),
     ) {
-        JasmineLoadingOverlay()
+        JasmineLoadingOverlay(modifier)
     }
 }
 
 @Composable
-internal fun JasmineLoadingOverlay() {
+internal fun JasmineLoadingOverlay(modifier: Modifier = Modifier) {
     Box(
-        Modifier.fillMaxSize()
+        modifier.fillMaxSize()
             .background(Color.Black.copy(alpha = 0.12f))
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -983,6 +982,7 @@ internal enum class CoverFormat(val width: Dp, val height: Dp, val radius: Dp) {
 internal fun BookCover(
     albumId: Long, gateway: ReaderGateway, modifier: Modifier = Modifier, fadeIn: Boolean = false,
     format: CoverFormat = CoverFormat.Grid, size: IntSize = detailCoverSize, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
+    placeholderColor: Color? = null, fadeInMillis: Int = 160, isScrolling: (() -> Boolean)? = null,
 ) {
     val cached = remember(albumId, gateway, size) { returnedImage ?: gateway.cachedCover(albumId, size) }
     var image by remember(albumId, gateway, size) { mutableStateOf<Bitmap?>(cached) }
@@ -999,22 +999,25 @@ internal fun BookCover(
             image = gateway.coverFromDisk(albumId, size)
             if (image != null) return@LaunchedEffect
             showPlaceholder = true
-            fading = fadeIn
-            image = gateway.cover(albumId, size)
+            val loaded = gateway.cover(albumId, size)
+            fading = loaded != null && fadeIn && isScrolling?.invoke() != true
+            image = loaded
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
             showPlaceholder = true
         }
-        if (fading && image != null) {
-            opacity.animateTo(1f, tween(160))
+        if (fading) {
+            opacity.animateTo(1f, tween(fadeInMillis)) {
+                if (fading && isScrolling?.invoke() == true) fading = false
+            }
             fading = false
         }
     }
     val shape = RoundedCornerShape(format.radius)
     val bounds = if (format == CoverFormat.Grid) modifier else modifier.size(format.width, format.height)
-    Box(bounds.clip(shape)) {
-        if ((showPlaceholder && image == null) || fading) {
+    Box(bounds.clip(shape).then(if (placeholderColor != null) Modifier.background(placeholderColor) else Modifier)) {
+        if (placeholderColor == null && ((showPlaceholder && image == null) || fading)) {
             Image(
                 bitmap = LocalBookCoverPlaceholder.current.value,
                 contentDescription = null,

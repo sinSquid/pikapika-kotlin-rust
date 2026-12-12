@@ -157,6 +157,12 @@ internal class ReaderGateway(
 
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
 
+    val favoriteDirectory = FavoriteDirectories.get(apiOrigin, session?.uid)
+
+    suspend fun loadFavoriteDirectory() {
+        favoriteDirectory.load { catalog(CatalogQuery.Favorites(), 1).folders }
+    }
+
     fun browseOnCooldown(): Boolean {
         val now = SystemClock.elapsedRealtime()
         val deadline = browseCooldowns[apiOrigin] ?: return false
@@ -253,19 +259,32 @@ internal class ReaderGateway(
         "favorite/toggle", JSONObject().put("method", "toggle_favorite").put("id", id),
     ) { it.getBoolean("favorite") }
 
-    suspend fun manageFolder(operation: String, folder: Long? = null, name: String? = null, album: Long? = null) = withContext(background) {
-        val mutation = JSONObject().put("operation", operation).put("folder", folder).put("name", name).put("album", album)
-        invoke(JSONObject().put("method", "manage_folder").put("mutation", mutation))
+    suspend fun manageFolder(operation: String, folder: Long? = null, name: String? = null, album: Long? = null) {
+        withContext(background) {
+            val mutation = JSONObject().put("operation", operation).put("folder", folder).put("name", name).put("album", album)
+            invoke(JSONObject().put("method", "manage_folder").put("mutation", mutation))
+            if (operation != "move") withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                favoriteDirectory.mutate(operation, folder, name)
+            }
+        }
+        if (operation == "add") {
+            try { loadFavoriteDirectory() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { Log.w("JasmineApi", "Folder created; directory refresh pending") }
+        }
     }
 
     suspend fun catalog(filter: CatalogQuery, page: Int): CatalogPage {
+        val directoryRevision = if (filter is CatalogQuery.Favorites) {
+            withContext(Dispatchers.Main.immediate) { favoriteDirectory.revision }
+        } else null
         val request = JSONObject().put("method", "catalog").put("filter", filter.payload())
             .put("page", page).put("order", filter.order)
         return when (filter) {
             is CatalogQuery.Browse -> measuredApi("categories/filter", request, ::parseCatalogPage)
             is CatalogQuery.Search -> measuredApi("search", request, ::parseCatalogPage)
             else -> withContext(background) {
-                try { parseCatalogPage(invoke(request)) }
+                try { parseCatalogPage(readRequest(request, coalescingVersion = directoryRevision)) }
                 catch (failure: ApiFailure) {
                     if (filter is CatalogQuery.Favorites && failure.loginRejected) throw FavoriteLoginRequired()
                     throw failure
@@ -460,7 +479,9 @@ internal class ReaderGateway(
         private val artworkIo = Dispatchers.IO.limitedParallelism(2)
     }
 
-    private suspend fun readRequest(request: JSONObject, onTiming: ((JSONObject?) -> Unit)? = null): JSONObject {
+    private suspend fun readRequest(
+        request: JSONObject, onTiming: ((JSONObject?) -> Unit)? = null, coalescingVersion: Long? = null,
+    ): JSONObject {
         val method = request.getString("method")
         if (method == "validate_session") {
             currentCoroutineContext().ensureActive()
@@ -470,14 +491,15 @@ internal class ReaderGateway(
             currentCoroutineContext().ensureActive()
             return invoke(request, onTiming = onTiming)
         }
-        val key = request.toString()
+        val payload = request.toString()
+        val key = if (coalescingVersion == null) payload else "$payload\n$coalescingVersion"
         val pending = CompletableDeferred<JSONObject>()
         pendingReads.putIfAbsent(key, pending)?.let { return JSONObject(it.await().toString()) }
         try {
             repeat(2) { attempt ->
                 currentCoroutineContext().ensureActive()
                 try {
-                    val result = invoke(JSONObject(key), onTiming = onTiming)
+                    val result = invoke(JSONObject(payload), onTiming = onTiming)
                     currentCoroutineContext().ensureActive()
                     pending.complete(result)
                     return JSONObject(result.toString())
