@@ -12,26 +12,31 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun PikaShelfActions(album: Album, account: AccountSession?) {
+internal fun PikaSubscriptionIcon(album: Album, account: AccountSession?, enabled: Boolean) {
     val owner = account?.uid ?: return
-    var picker by remember(album.id) { mutableStateOf(false) }
-    val subscriptionRevision = Subscriptions.revision
+    val revision = Subscriptions.revision
     val saved =
-        remember(album.id, owner, subscriptionRevision) {
+        remember(album.id, owner, revision) {
             Subscriptions.entries(owner).has(album.id.toString())
         }
-    Row {
-        TextButton(
-            onClick = {
-                if (saved) Subscriptions.cancel(owner, setOf(album.id))
-                else Subscriptions.subscribe(owner, album)
-            }
-        ) {
-            JasmineIcon(JasmineGlyph.Bell)
-            Text(if (saved) "取消订阅" else "订阅作品")
-        }
-        if (album.tags.isNotEmpty()) TextButton(onClick = { picker = true }) { Text("收藏标签") }
+    AlbumActionIcon(
+        if (saved) JasmineGlyph.BellFilled else JasmineGlyph.Bell,
+        if (saved) "取消订阅" else "订阅作品",
+        enabled,
+        if (saved) LocalActionIconColors.current.favorite
+        else androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+    ) {
+        if (saved) Subscriptions.cancel(owner, setOf(album.id))
+        else Subscriptions.subscribe(owner, album)
     }
+}
+
+@Composable
+internal fun PikaTagAction(album: Album, account: AccountSession?) {
+    val owner = account?.uid ?: return
+    if (album.tags.isEmpty()) return
+    var picker by remember(album.id, owner) { mutableStateOf(false) }
+    TextButton(onClick = { picker = true }) { Text("收藏标签") }
     if (picker)
         JasmineDialog("收藏标签", { picker = false }, scrollable = true) {
             album.tags.forEach { tag ->
@@ -50,13 +55,7 @@ internal fun PikaShelfActions(album: Album, account: AccountSession?) {
 }
 
 @Composable
-internal fun PikaShelf(
-    owner: Long,
-    gateway: ReaderGateway,
-    close: () -> Unit,
-    open: (Long) -> Unit,
-    search: (String) -> Unit,
-) {
+internal fun PikaShelf(owner: Long, close: () -> Unit, search: (String) -> Unit) {
     var tags by remember(owner) { mutableStateOf(PikaApplication.shelf(owner, "tags")) }
     JasmineDialog(
         "收藏标签",
@@ -89,7 +88,13 @@ internal fun PikaShelf(
 }
 
 @Composable
-internal fun SubscriptionUpdates(owner: Long, gateway: ReaderGateway, open: (Long) -> Unit) {
+internal fun SubscriptionUpdates(
+    owner: Long,
+    gateway: ReaderGateway,
+    toast: JasmineToastState,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    open: (Long) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val revision = Subscriptions.revision
     val subscriptions = remember(owner, revision) { Subscriptions.entries(owner) }
@@ -109,24 +114,42 @@ internal fun SubscriptionUpdates(owner: Long, gateway: ReaderGateway, open: (Lon
     val selected = remember(owner) { mutableStateListOf<Long>() }
     var confirm by remember(owner) { mutableStateOf(false) }
     var busy by remember(owner) { mutableStateOf(false) }
-    var message by remember(owner) { mutableStateOf("") }
     LaunchedEffect(ids) { selected.retainAll(ids.toSet()) }
-    androidx.compose.foundation.lazy.LazyColumn(
-        contentPadding =
-            androidx.compose.foundation.layout.PaddingValues(
-                horizontal = jasmineGutter,
-                vertical = 8.dp,
-            )
-    ) {
-        item {
-            Row {
+    Column(Modifier.fillMaxSize().padding(horizontal = jasmineGutter)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (managing) {
                 TextButton(
-                    enabled = !busy,
+                    enabled = ids.isNotEmpty(),
+                    onClick = {
+                        selected.clear()
+                        selected.addAll(ids)
+                    },
+                ) {
+                    Text("全选")
+                }
+                TextButton(enabled = selected.isNotEmpty(), onClick = { confirm = true }) {
+                    Text("取消订阅（${selected.size}）")
+                }
+                TextButton(
+                    onClick = {
+                        managing = false
+                        selected.clear()
+                    }
+                ) {
+                    Text("完成")
+                }
+            } else {
+                TextButton(
+                    enabled = !busy && ids.isNotEmpty(),
                     onClick = {
                         busy = true
                         scope.launch {
                             try {
-                                message = Subscriptions.check(owner, gateway)
+                                when (val failures = Subscriptions.check(owner, gateway)) {
+                                    null -> toast.show("正在检查更新")
+                                    0 -> toast.show("更新检查完成", ToastTone.Success)
+                                    else -> toast.show("$failures 部作品检查失败", ToastTone.Failure)
+                                }
                             } finally {
                                 busy = false
                             }
@@ -135,59 +158,41 @@ internal fun SubscriptionUpdates(owner: Long, gateway: ReaderGateway, open: (Lon
                 ) {
                     Text(if (busy) "检查中…" else "检查更新")
                 }
-                TextButton(
-                    onClick = {
-                        managing = !managing
-                        selected.clear()
-                    }
-                ) {
-                    Text(if (managing) "完成" else "管理")
-                }
-                if (managing)
+                TextButton(enabled = ids.isNotEmpty(), onClick = { managing = true }) { Text("管理") }
+            }
+        }
+        androidx.compose.foundation.lazy.LazyColumn(
+            Modifier.weight(1f),
+            contentPadding = PaddingValues(bottom = bottomPadding + 8.dp),
+        ) {
+            if (ids.isEmpty()) item { Text("暂无订阅，进入漫画详情点击铃铛添加") }
+            items(ids.size, key = { ids[it] }) { index ->
+                val id = ids[index]
+                val item = subscriptions.getJSONObject(id.toString())
+                val count = Subscriptions.unread(item).size
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    if (managing)
+                        androidx.compose.material3.Checkbox(
+                            id in selected,
+                            { checked -> if (checked) selected.add(id) else selected.remove(id) },
+                            modifier =
+                                Modifier.semantics {
+                                    contentDescription = "选择订阅 " + item.getString("title")
+                                },
+                        )
                     TextButton(
                         onClick = {
-                            selected.clear()
-                            selected.addAll(ids)
-                        }
+                            if (managing) {
+                                if (!selected.remove(id)) selected.add(id)
+                            } else open(id)
+                        },
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Text("全选")
+                        Text(item.getString("title") + if (count > 0) " · 有 $count 章更新" else "")
                     }
-            }
-            if (message.isNotEmpty()) Text(message)
-            if (ids.isEmpty()) Text("暂无订阅，进入漫画详情点击铃铛添加")
-        }
-        items(ids.size, key = { ids[it] }) { index ->
-            val id = ids[index]
-            val item = subscriptions.getJSONObject(id.toString())
-            val count = Subscriptions.unread(item).size
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                if (managing)
-                    androidx.compose.material3.Checkbox(
-                        id in selected,
-                        { checked -> if (checked) selected.add(id) else selected.remove(id) },
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription = "选择订阅 " + item.getString("title")
-                            },
-                    )
-                TextButton(
-                    onClick = {
-                        if (managing) {
-                            if (!selected.remove(id)) selected.add(id)
-                        } else open(id)
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(item.getString("title") + if (count > 0) " · 有 $count 章更新" else "")
                 }
             }
         }
-        if (managing)
-            item {
-                TextButton(enabled = selected.isNotEmpty(), onClick = { confirm = true }) {
-                    Text("取消订阅（" + selected.size + "）")
-                }
-            }
     }
     if (confirm)
         JasmineDialog(

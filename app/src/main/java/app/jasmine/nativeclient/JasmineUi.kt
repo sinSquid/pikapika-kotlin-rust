@@ -332,7 +332,7 @@ internal enum class JasmineGlyph {
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Bookmark, BookmarkFilled, Download, DownloadBatch, ChapterList, Info,
     FolderManage, FolderMove, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
-    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning, CategoryGrid, Bell,
+    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning, CategoryGrid, Bell, BellFilled, Like, LikeFilled,
 }
 
 internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
@@ -513,11 +513,40 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(12f to 7f, 8f to 5.5f, 3.5f to 5.5f, 3.5f to 18f, 8f to 18f, 12f to 19.5f,
                     16f to 18f, 20.5f to 18f, 20.5f to 5.5f, 16f to 5.5f, 12f to 7f, 12f to 19.5f)
             }
-            JasmineGlyph.Bell -> {
-                shape(5f to 17f, 7f to 14f, 7f to 9f)
-                drawArc(color,180f,180f,false,point(7f,4f),Size(10f*scale,10f*scale),style=stroke)
-                shape(17f to 9f,17f to 14f,19f to 17f,5f to 17f)
+            JasmineGlyph.Bell, JasmineGlyph.BellFilled -> {
+                val bell = Path().apply {
+                    moveTo(5f*scale,17f*scale)
+                    lineTo(7f*scale,14f*scale)
+                    lineTo(7f*scale,9f*scale)
+                    cubicTo(7f*scale,2.4f*scale,17f*scale,2.4f*scale,17f*scale,9f*scale)
+                    lineTo(17f*scale,14f*scale)
+                    lineTo(19f*scale,17f*scale)
+                    close()
+                }
+                if (glyph == JasmineGlyph.BellFilled) drawPath(bell,color) else drawPath(bell,color,style=stroke)
                 drawArc(color,0f,180f,false,point(10f,18f),Size(4f*scale,4f*scale),style=stroke)
+            }
+            JasmineGlyph.Like, JasmineGlyph.LikeFilled -> {
+                val thumb = Path().apply {
+                    moveTo(8f*scale,10f*scale)
+                    lineTo(12.1f*scale,4.2f*scale)
+                    quadraticTo(14.3f*scale,3f*scale,14.7f*scale,5.5f*scale)
+                    lineTo(14.4f*scale,9.2f*scale)
+                    lineTo(18.6f*scale,9.2f*scale)
+                    quadraticTo(21f*scale,9.2f*scale,20.4f*scale,11.6f*scale)
+                    lineTo(18.8f*scale,18.2f*scale)
+                    quadraticTo(18.4f*scale,20f*scale,16.6f*scale,20f*scale)
+                    lineTo(8f*scale,20f*scale)
+                    close()
+                }
+                val filled = glyph == JasmineGlyph.LikeFilled
+                if (filled) {
+                    drawPath(thumb,color)
+                    drawRoundRect(color,point(3f,10f),Size(3.3f*scale,10f*scale),CornerRadius(scale))
+                } else {
+                    drawPath(thumb,color,style=stroke)
+                    box(3f,10f,3.3f,10f,1f)
+                }
             }
             JasmineGlyph.CategoryGrid -> {
                 for (x in listOf(4f, 13f)) for (y in listOf(4f, 13f)) box(x, y, 7f, 7f, 1.5f)

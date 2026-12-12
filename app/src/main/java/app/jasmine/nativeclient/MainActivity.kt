@@ -16,6 +16,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -914,8 +916,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             { manageFolders = false }, favorites::manageFolder)
     }
 
-    if(showingPikaShelf && account!=null) PikaShelf(account.uid,gateway,{showingPikaShelf=false},
-        open={id->openWork(id)}, search={tag->
+    if(showingPikaShelf && account!=null) PikaShelf(account.uid,{showingPikaShelf=false}, search={tag->
             tab=MainTab.Discover
             catalog.submit(CatalogQuery.Search(tag,3,catalog.query.order))
         })
@@ -981,34 +982,45 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }
                             }
                         }
-                        Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = jasmineGutter - 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            JasmineTab("离线书架", !showFavorites && !showSubscriptionUpdates, onClick = { showSubscriptionUpdates=false; showFavorites = false })
-                            JasmineTab("收藏", showFavorites && !showSubscriptionUpdates, onClick = {
-                                showSubscriptionUpdates=false
-                                if (account == null) onAccount()
-                                else if (loginStatus == LoginStatus.Expired) onReauthenticateFavorites()
-                                else if (loginStatus != LoginStatus.Checking) {
-                                    showFavorites = true
-                                    if (favorites.items.isEmpty() && !favoritesNeedRefresh) favorites.fetch()
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = jasmineGutter - 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                JasmineTab("离线书架", !showFavorites && !showSubscriptionUpdates, onClick = {
+                                    showSubscriptionUpdates = false
+                                    showFavorites = false
+                                })
+                                JasmineTab("收藏", showFavorites && !showSubscriptionUpdates, onClick = {
+                                    showSubscriptionUpdates = false
+                                    if (account == null) onAccount()
+                                    else if (loginStatus == LoginStatus.Expired) onReauthenticateFavorites()
+                                    else if (loginStatus != LoginStatus.Checking) {
+                                        showFavorites = true
+                                        if (favorites.items.isEmpty() && !favoritesNeedRefresh) favorites.fetch()
+                                    }
+                                })
+                                if (account != null) {
+                                    val label = if (unreadChapters > 0) "订阅更新（$unreadChapters）" else "订阅更新"
+                                    JasmineTab(label, showSubscriptionUpdates, onClick = { showSubscriptionUpdates = true })
                                 }
-                            })
-                            if (showFavorites) {
-                                Spacer(Modifier.weight(1f))
+                            }
+                            if (showFavorites && !showSubscriptionUpdates) {
                                 ShelfIconButton(JasmineGlyph.FolderManage, "管理收藏夹", !busy && !favorites.loginRequired) {
                                     manageFolders = true
                                 }
                             }
-                        }
-                        if(account!=null) Row(Modifier.padding(horizontal=jasmineGutter)) {
-                            TextButton(onClick={showSubscriptionUpdates=!showSubscriptionUpdates}) {
-                                Text("订阅更新" + if(unreadChapters>0) "（$unreadChapters）" else "")
+                            if (account != null) {
+                                ShelfIconButton(JasmineGlyph.Bookmark, "收藏标签", !busy) { showingPikaShelf = true }
                             }
-                            TextButton(onClick={showingPikaShelf=true}) { Text("收藏标签") }
                         }
                         HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
                         if (showSubscriptionUpdates && account!=null) {
-                            key(account.uid) { SubscriptionUpdates(account.uid,gateway) { id -> openWork(id) } }
+                            key(account.uid) { SubscriptionUpdates(account.uid, gateway, toast, navigationHeight) { id -> openWork(id) } }
                         } else if (showFavorites) {
                             CatalogScreen(favorites, gateway, canOpen = !busy, bottomPadding = navigationHeight,
                                 openingAlbum = openingFavorite, onOpen = { id, beforeOpen ->

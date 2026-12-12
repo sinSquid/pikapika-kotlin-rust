@@ -100,8 +100,8 @@ internal object Subscriptions {
         write(owner, data)
     }
 
-    suspend fun check(owner: Long, gateway: ReaderGateway): String {
-        if (!checking.add(owner)) return "正在检查更新"
+    suspend fun check(owner: Long, gateway: ReaderGateway): Int? {
+        if (!checking.add(owner)) return null
         var failed = 0
         try {
             val snapshot = begin(owner)
@@ -114,7 +114,7 @@ internal object Subscriptions {
                     failed++
                 }
             }
-            return if (failed > 0) "$failed 部作品检查失败，其余已更新" else "更新检查完成"
+            return failed
         } finally {
             checking.remove(owner)
         }

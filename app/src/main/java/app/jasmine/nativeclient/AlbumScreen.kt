@@ -249,13 +249,10 @@ internal fun AlbumScreen(
                             if (album.tags.isNotEmpty()) AlbumSearchTerms(
                                 album.tags, " · ", MaterialTheme.typography.labelMedium, enabled && !posting, maxLines = 3,
                             ) { onSearchTerm(it, 3) }
+                            PikaTagAction(album, account)
                         }
                     }
 
-                }
-                key(account?.uid) {
-                    PikaShelfActions(album,account)
-                    PikaLike(album,gateway,enabled && account!=null,onLikeSynced)
                 }
                 Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                     val actionColors = LocalActionIconColors.current
@@ -271,6 +268,23 @@ internal fun AlbumScreen(
                         actionColors.continueRead, waiting = pendingChapter?.targetId == 0L,
                     ) { onResume?.let { requestChapter(ChapterOpening(0L, it)) } }
                     Spacer(Modifier.weight(1f))
+                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty(), iconSize = 24.dp) {
+                        downloadRequest = true to album.chapters
+                    }
+                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "下载所选章节", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size, iconSize = 24.dp) {
+                        downloadRequest = false to selectedChapters
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().height(48.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val actionColors = LocalActionIconColors.current
+                    key(account?.uid) {
+                        PikaSubscriptionIcon(album, account, enabled && !posting)
+                        PikaLike(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
+                    }
                     val favorite = album.favorite == true
                     val canFavorite = enabled && account != null && album.favorite != null && !favoriteBusy
                     AlbumActionIcon(
@@ -283,12 +297,7 @@ internal fun AlbumScreen(
                         if (favorite) actionColors.favorite else colors.onSurfaceVariant,
                         waiting = favoriteBusy, onClick = onFavorite,
                     )
-                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty(), iconSize = 24.dp) {
-                        downloadRequest = true to album.chapters
-                    }
-                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "下载所选章节", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size, iconSize = 24.dp) {
-                        downloadRequest = false to selectedChapters
-                    }
+
                 }
             }
         }
@@ -483,7 +492,7 @@ private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AlbumActionIcon(
+internal fun AlbumActionIcon(
     icon: JasmineGlyph, description: String, enabled: Boolean, tint: Color,
     waiting: Boolean = false, count: Int = 0, iconSize: androidx.compose.ui.unit.Dp = 24.dp, onClick: () -> Unit,
 ) {

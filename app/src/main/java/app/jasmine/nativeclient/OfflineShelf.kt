@@ -222,8 +222,11 @@ internal fun OfflineShelf(
 
     if (showQueue) DownloadQueue(entries, { showQueue=false }, pause, resume, cancel)
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal=jasmineGutter),verticalAlignment=Alignment.CenterVertically) {
-            Text("离线书架",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = jasmineGutter),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             IconButton(onClick={showSearch=!showSearch},modifier=Modifier.semantics{contentDescription="搜索离线书架"}) {JasmineIcon(JasmineGlyph.Search)}
             IconButton(onClick={showQueue=true},modifier=Modifier.semantics{contentDescription="下载队列"}) {JasmineIcon(JasmineGlyph.Download)}
         }
