@@ -40,16 +40,17 @@ internal data class DownloadEntry(
     val total: Int,
     val state: String,
     val downloadedPages: Int,
+    val created: Long = 0,
 )
 
-internal data class OfflineChapter(val title: String, val files: List<PageLocation>)
+internal data class OfflineChapter(val title: String, val files: List<PageLocation>, val next: ChapterLink? = null)
 
-internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_downloads.db", null, 1) {
+internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_downloads.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE downloads (
             account INTEGER NOT NULL, album INTEGER NOT NULL, chapter INTEGER NOT NULL,
             album_title TEXT NOT NULL, chapter_title TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0,
-            manifest TEXT, state TEXT NOT NULL DEFAULT 'queued', PRIMARY KEY(account, album, chapter)
+            created INTEGER NOT NULL DEFAULT 0, next_id INTEGER, next_title TEXT, manifest TEXT, state TEXT NOT NULL DEFAULT 'queued', PRIMARY KEY(account, album, chapter)
         )""".trimIndent())
         db.execSQL("""CREATE TABLE download_pages (
             account INTEGER NOT NULL, album INTEGER NOT NULL, chapter INTEGER NOT NULL, page INTEGER NOT NULL,
@@ -59,14 +60,21 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("Unsupported offline database version $oldVersion → $newVersion")
+        if (oldVersion < 3) db.execSQL("ALTER TABLE downloads ADD COLUMN created INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN next_id INTEGER")
+            db.execSQL("ALTER TABLE downloads ADD COLUMN next_title TEXT")
+        }
     }
 
-    fun enqueue(key: DownloadKey, albumTitle: String, chapterTitle: String) {
+    fun enqueue(key: DownloadKey, albumTitle: String, chapterTitle: String, next: ChapterLink?) {
         writableDatabase.insertWithOnConflict("downloads", null, values(key).apply {
             put("album_title", albumTitle)
             put("chapter_title", chapterTitle)
+            put("created", System.currentTimeMillis())
         }, SQLiteDatabase.CONFLICT_IGNORE)
+        writableDatabase.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE account=? AND album=? AND chapter=?",
+            arrayOf(next?.id, next?.title, key.account, key.album, key.chapter))
         changed()
     }
 
@@ -75,6 +83,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         db.beginTransaction()
         try {
             db.insertOrThrow("downloads", null, values(key).apply {
+                put("created", System.currentTimeMillis())
                 put("album_title", title)
                 put("chapter_title", title)
                 put("total", pages.size)
@@ -97,17 +106,17 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
 
     fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
         """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
-            CASE WHEN d.state IN ('running', 'queued') AND d.total > 0 THEN (
+            CASE WHEN d.total > 0 THEN (
                 SELECT COUNT(*) FROM download_pages p
                 WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter AND p.page>=0 AND p.page<d.total
-            ) ELSE 0 END
+            ) ELSE 0 END, d.created
             FROM downloads d WHERE d.account=? ORDER BY d.album_title, d.album, d.chapter""",
         arrayOf(account.toString()),
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                    cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6)))
+                    cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7)))
             }
         }
     }
@@ -126,7 +135,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
 
     fun requeue(key: DownloadKey): Boolean {
         val updated = writableDatabase.update("downloads", ContentValues().apply { put("state", "queued") },
-            "$match AND state IN ('failed','account')", key.arguments()) > 0
+            "$match AND state IN ('failed','account','paused')", key.arguments()) > 0
         if (updated) changed()
         return updated
     }
@@ -175,7 +184,12 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         check(entry.state == "ready" && entry.total > 0)
         val downloaded = pages(entry.key)
         val files = List(entry.total) { index -> downloaded.getValue(index).also { check(it.file.isFile) } }
-        return OfflineChapter(entry.chapterTitle, files)
+        val key = entry.key
+        val next = readableDatabase.rawQuery("SELECT next_id,next_title FROM downloads WHERE account=? AND album=? AND chapter=?",
+            arrayOf(key.account.toString(), key.album.toString(), key.chapter.toString())).use {
+            if (it.moveToFirst() && !it.isNull(0)) ChapterLink(it.getLong(0), it.getString(1)) else null
+        }
+        return OfflineChapter(entry.chapterTitle, files, next)
     }
 
     fun delete(key: DownloadKey, root: File) {
@@ -232,10 +246,11 @@ internal class OfflineDownloads(
     private val offlineRoot = context.filesDir.resolve("offline-images")
 
     suspend fun enqueue(account: Long?, album: Album, chapters: List<ChapterLink>) = withContext(Dispatchers.IO) {
+        val successors = album.chapters.zipWithNext().associate { (current, next) -> current.id to next }
         for (chapter in chapters) {
             val key = DownloadKey(account ?: 0L, album.id, chapter.id)
             chapterLock(key).withLock {
-                store.enqueue(key, album.title, chapter.title)
+                store.enqueue(key, album.title, chapter.title, successors[chapter.id])
                 schedule(key)
             }
         }
@@ -243,6 +258,31 @@ internal class OfflineDownloads(
 
     suspend fun retry(key: DownloadKey) = withContext(Dispatchers.IO) {
         chapterLock(key).withLock { schedule(key) }
+    }
+
+    suspend fun pause(keys: List<DownloadKey>) = withContext(Dispatchers.IO) {
+        for (key in keys) {
+            // Cancel first, then wait for the in-flight page writer before persisting pause.
+            workManager.cancelUniqueWork(key.workName).result.get()
+            chapterLock(key).withLock {
+                val entry = store.list(key.account).firstOrNull { it.key == key }
+                if (entry != null && entry.state != "ready") store.state(key, "paused")
+            }
+        }
+    }
+
+    suspend fun resume(keys: List<DownloadKey>) {
+        for (key in keys) retry(key)
+    }
+
+    suspend fun cancelIncomplete(keys: List<DownloadKey>) = withContext(Dispatchers.IO) {
+        for (key in keys) {
+            workManager.cancelUniqueWork(key.workName).result.get()
+            chapterLock(key).withLock {
+                val entry = store.list(key.account).firstOrNull { it.key == key }
+                if (entry != null && entry.state != "ready") store.delete(key, offlineRoot)
+            }
+        }
     }
 
     suspend fun delete(keys: List<DownloadKey>) = withContext(Dispatchers.IO) {

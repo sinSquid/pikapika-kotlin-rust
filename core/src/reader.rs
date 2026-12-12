@@ -14,6 +14,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+mod resources;
+use resources::ImageBudget;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -74,6 +76,8 @@ fn measure_http<T>(action: impl FnOnce() -> T) -> T {
 
 #[derive(Debug, Error)]
 pub enum ReaderError {
+    #[error("{0}")]
+    ChapterData(Box<ReaderError>),
     #[error("invalid server URL or proxy configuration")]
     Configuration,
     #[error("device clock cannot be used for the request")]
@@ -128,6 +132,9 @@ pub struct Album {
     pub authors: Vec<String>,
     pub description: Option<String>,
     pub tags: Vec<String>,
+    pub published: Option<Value>,
+    pub updated: Option<Value>,
+    pub related: Vec<CatalogItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,6 +186,7 @@ pub struct CatalogItem {
     pub id: u64,
     pub title: String,
     pub author: String,
+    pub updated: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -262,7 +270,9 @@ impl ReaderClient {
             builder = builder.proxy(Proxy::all(proxy).map_err(|_| ReaderError::Configuration)?);
         }
         Ok(Self {
-            http: builder.build()?,
+            http: if authenticated {
+                resources::authenticated_transport(api_origin.as_str(), proxy, || builder.build())?
+            } else { builder.build()? },
             api_origin,
             image_origin: origin(image_origin)?,
             session_ready: Mutex::new(authenticated),
@@ -581,7 +591,7 @@ impl ReaderClient {
         order: &str,
     ) -> Result<CatalogPage, ReaderError> {
         let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
-        if page == 0 || !matches!(order, "mr" | "mv" | "mp" | "tf") {
+        if page == 0 || !matches!(order, "" | "mr" | "mv" | "mp" | "tf") {
             return Err(ReaderError::CatalogFilter);
         }
         let page_string = page.to_string();
@@ -669,6 +679,7 @@ impl ReaderClient {
                     id,
                     title: album.title,
                     author: String::new(),
+                    updated: album.updated,
                 }]
             } else {
                 Vec::new()
@@ -723,6 +734,15 @@ impl ReaderClient {
             authors: album.author.unwrap_or_default(),
             description: album.description,
             tags: album.tags.unwrap_or_default(),
+            published: album.addtime,
+            updated: album.update_at,
+            related: album.related_list.unwrap_or_default().into_iter().filter_map(|v| {
+                let id = v.get("id").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()))?;
+                let title = v.get("name")?.as_str()?.to_owned();
+                (id > 0 && id != album_id).then(|| CatalogItem { id, title,
+                    author: v.get("author").and_then(Value::as_str).unwrap_or("").into(),
+                    updated: v.get("update_at").cloned() })
+            }).collect(),
         })
     }
 
@@ -743,6 +763,8 @@ impl ReaderClient {
     fn artwork(&self, kind: &str, name: &str, directory: &Path) -> Result<PathBuf, ReaderError> {
         let root = directory.join(kind);
         let path = root.join(name);
+        let file_lock = resources::cache_file(&path);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         if path.is_file() {
             return Ok(path);
         }
@@ -754,7 +776,9 @@ impl ReaderClient {
             self.send_bound(self.http.get(url).header("Referer", self.api_origin.as_str()))?,
             4 * 1024 * 1024,
         )?;
-        checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
+        let (width, height) = checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
+        let _budget = ImageBudget::acquire(u64::from(width) * u64::from(height) * 12);
+        image::load_from_memory(&bytes).map_err(|_| ReaderError::Image)?;
         fs::create_dir_all(&root)?;
         let mut temporary = NamedTempFile::new_in(root)?;
         use std::io::Write;
@@ -769,9 +793,8 @@ impl ReaderClient {
         }
         self.ensure_session()?;
         let id = chapter_id.to_string();
-        let (response, timestamp) = self.api_get("chapter", &[("id", &id)], false)?;
-        let payload = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &timestamp)?;
-        let mut chapter = parse_chapter(payload, album_id, chapter_id)?;
+        let (mut chapter, timestamp) = self.chapter_data(album_id, chapter_id, &id)
+            .map_err(|error| ReaderError::ChapterData(Box::new(error)))?;
         let (response, _) = self.api_get(
             "chapter_view_template",
             &[
@@ -793,6 +816,12 @@ impl ReaderClient {
             .and_then(|value| value.trim().parse().ok())
             .ok_or(ReaderError::Response)?;
         Ok(chapter)
+    }
+
+    fn chapter_data(&self, album_id: u64, chapter_id: u64, id: &str) -> Result<(Chapter, String), ReaderError> {
+        let (response, timestamp) = self.api_get("chapter", &[("id", id)], false)?;
+        let payload = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &timestamp)?;
+        Ok((parse_chapter(payload, album_id, chapter_id)?, timestamp))
     }
 
     fn ensure_session(&self) -> Result<(), ReaderError> {
@@ -821,6 +850,8 @@ impl ReaderClient {
         let chapter_id = chapter.chapter_id.to_string();
         let directory = cache.join(chapter.album_id.to_string()).join(&chapter_id);
         let path = directory.join(format!("{}-{name}.png", chapter.scramble_id));
+        let file_lock = resources::cache_file(&path);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(file) = File::open(&path)
             && let Ok((width, height)) = checked_dimensions(ImageReader::with_format(
                 io::BufReader::new(file),
@@ -845,6 +876,8 @@ impl ReaderClient {
         let bytes = read_body(response, IMAGE_RESPONSE_LIMIT)?;
         let stem = name.rsplit_once('.').ok_or(ReaderError::Chapter)?.0;
         let strips = strip_count(chapter.scramble_id, chapter.chapter_id, stem);
+        let (width, height) = checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
+        let _budget = ImageBudget::acquire(u64::from(width) * u64::from(height) * 12);
         let image = restore_image(&bytes, strips)?;
 
         fs::create_dir_all(&directory)?;
@@ -1105,6 +1138,10 @@ struct ApiAlbum {
     author: Option<Vec<String>>,
     description: Option<String>,
     tags: Option<Vec<String>>,
+    addtime: Option<Value>,
+    update_at: Option<Value>,
+    #[serde(default)]
+    related_list: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -1150,6 +1187,7 @@ impl ApiCatalog {
                     id,
                     title: item.name,
                     author: item.author.unwrap_or_default(),
+                    updated: item.update_at,
                 })
             })
             .collect::<Result<_, ReaderError>>()?;
@@ -1177,6 +1215,7 @@ struct ApiCatalogItem {
     id: Number,
     name: String,
     author: Option<String>,
+    update_at: Option<Value>,
 }
 
 fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
@@ -1209,7 +1248,7 @@ fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
             Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"),
             _ => String::new(),
         };
-        Some(CatalogItem { id, title, author })
+        Some(CatalogItem { id, title, author, updated: item.get("update_at").cloned() })
     }).collect();
     if !rows.is_empty() && items.is_empty() {
         return Err(ReaderError::Response);
@@ -1937,6 +1976,165 @@ mod tests {
             .write_to(&mut output, ImageFormat::Png)
             .unwrap();
         output.into_inner()
+    }
+
+    #[test]
+    fn chapter_retry_only_for_metadata_endpoint() {
+        for failed_path in ["/setting", "/chapter?", "/chapter_view_template?"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for connection in listener.incoming().take(3) {
+                    let mut socket = connection.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap();
+                    let mut timestamp = String::new();
+                    for line in reader.lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() { break }
+                        if let Some(value) = line.strip_prefix("tokenparam: ") {
+                            timestamp = value.split(',').next().unwrap().to_owned();
+                        }
+                    }
+                    if first.starts_with(&format!("GET {failed_path}")) {
+                        write!(socket, "HTTP/1.1 500 Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        break;
+                    }
+                    let value = if first.starts_with("GET /setting") { "{}" } else { CHAPTER };
+                    let payload = encrypted_envelope(value, &timestamp);
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+                    socket.write_all(&payload).unwrap();
+                }
+            });
+            let client = ReaderClient::new(&origin, &origin, None).unwrap();
+            let error = client.chapter(438516, 438516).unwrap_err();
+            if failed_path == "/chapter?" {
+                assert!(matches!(error, ReaderError::ChapterData(inner) if matches!(*inner, ReaderError::Http(500))));
+            } else {
+                assert!(matches!(error, ReaderError::Http(500)));
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn route_probes_require_valid_business_responses() {
+        for (api, status, body, succeeds) in [
+            (true, 200, r#"{"content":[]}"#, true),
+            (true, 200, r#"{"other":[]}"#, false),
+            (true, 200, r#"{"content":[{"id":0,"name":"x"}]}"#, false),
+            (true, 500, "", false),
+            (true, 429, "", false),
+            (false, 200, "png", true),
+            (false, 200, "<html>error</html>", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for connection in listener.incoming().take(if api { 2 } else { 1 }) {
+                    let mut socket = connection.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap();
+                    let setting = first.starts_with("GET /setting ");
+                    assert!(setting || first.starts_with(if api { "GET /categories/filter?" } else { "GET /media/photos/438516/00001.webp " }));
+                    let mut stamp = String::new();
+                    for line in reader.lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() { break; }
+                        if let Some(v) = line.strip_prefix("tokenparam: ") { stamp = v.split(',').next().unwrap().to_owned(); }
+                    }
+                    let code = if setting { 200 } else { status };
+                    let bytes = if setting { encrypted_envelope("{}", &stamp) }
+                        else if api { encrypted_envelope(body, &stamp) }
+                        else if body == "png" { stripe_fixture() } else { body.as_bytes().to_vec() };
+                    write!(socket,"HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+                    socket.write_all(&bytes).unwrap();
+                }
+            });
+            let client = ReaderClient::new(&origin, &origin, None).unwrap();
+            let result = client.probe_route(if api { RouteKind::Api } else { RouteKind::Images });
+            assert_eq!(result.is_ok(), succeeds);
+            if status == 429 { assert!(matches!(result, Err(ReaderError::RateLimited(Some(v))) if v == "30")); }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn authenticated_snapshots_reuse_transport_with_separate_cookies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for value in ["first", "second"] {
+                let mut reader = BufReader::new(&mut socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut stamp = String::new();
+                let mut cookie = String::new();
+                for line in reader.lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() { break; }
+                    if let Some(v) = line.strip_prefix("tokenparam: ") { stamp = v.split(',').next().unwrap().to_owned(); }
+                    if let Some(v) = line.strip_prefix("cookie: ") { cookie = v.to_owned(); }
+                }
+                assert_eq!(cookie, format!("AVS={value}"));
+                let bytes = encrypted_envelope("{}", &stamp);
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",bytes.len()).unwrap();
+                socket.write_all(&bytes).unwrap();
+            }
+        });
+        let session = |cookie: &str| AccountSession {
+            uid: 1, username: "fixture".into(), origin: origin.clone(), cookies: cookie.into(), cookie_jar: None,
+        };
+        // Keep both wrappers alive so pool capacity changes in other tests cannot affect this assertion.
+        let first = ReaderClient::with_session(&origin,&origin,None,Some(&session("AVS=first"))).unwrap();
+        let second = ReaderClient::with_session(&origin,&origin,None,Some(&session("AVS=second"))).unwrap();
+        first.read_api("categories",&[]).unwrap();
+        second.read_api("categories",&[]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn album_dates_recommendations_and_default_order_reach_the_bridge() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for (expected, value) in [
+                ("/setting", "{}"),
+                ("/album?id=42", r#"{"id":42,"name":"fixture","series":[],"addtime":"1700000000","update_at":1701000000000,"related_list":[{"id":"43","name":"next"}]}"#),
+                ("/categories/filter?", r#"{"content":[],"total":0}"#),
+            ] {
+                let mut socket = listener.accept().unwrap().0;
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut input = BufReader::new(&mut socket);
+                let mut request = String::new();
+                let mut timestamp = String::new();
+                loop {
+                    let mut line = String::new();
+                    input.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() { break }
+                    if let Some(value) = line.strip_prefix("tokenparam: ") {
+                        timestamp = value.split(',').next().unwrap().to_owned();
+                    }
+                    request.push_str(&line);
+                }
+                assert!(request.starts_with(&format!("GET {expected}")));
+                if expected.starts_with("/categories") { assert!(request.lines().next().unwrap().contains("&o=")); }
+                let payload = encrypted_envelope(value, &timestamp);
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+                socket.write_all(&payload).unwrap();
+            }
+        });
+        let client = ReaderClient::new(&origin, &origin, None).unwrap();
+        let album = client.album(42).unwrap();
+        assert_eq!(album.published.unwrap(), Value::String("1700000000".into()));
+        assert_eq!(album.updated.unwrap(), serde_json::json!(1701000000000u64));
+        assert_eq!(album.related[0].id, 43);
+        client.catalog(CatalogFilter::Browse { category: "".into(), period: "a".into() }, 1, "").unwrap();
+        server.join().unwrap();
     }
 
     fn encrypted_envelope(text: &str, time: &str) -> Vec<u8> {

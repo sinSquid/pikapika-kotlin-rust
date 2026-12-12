@@ -1,5 +1,8 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,6 +10,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,10 +30,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -74,11 +82,16 @@ import androidx.compose.ui.unit.sp
 @Composable
 internal fun detailChapterTextStyle(): TextStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp)
 
+internal class EntryChapterFailure(cause: Exception) : Exception(cause)
+internal class EntryImageFailure(cause: Exception) : Exception(cause)
+
 private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 
 @Composable
 internal fun AlbumScreen(
     album: Album,
+    onRelated: (CatalogItem) -> Unit,
+    progress: ReadingProgress,
     toast: JasmineToastState,
     gateway: ReaderGateway,
     enabled: Boolean,
@@ -87,21 +100,33 @@ internal fun AlbumScreen(
     onChapter: suspend (ChapterLink) -> Unit,
     onPostingChanged: (Boolean) -> Unit,
     onDownload: (List<ChapterLink>) -> Unit,
+    onConfirmedDownload: suspend (List<ChapterLink>) -> Unit,
+    favoriteBusy: Boolean,
     onFavorite: () -> Unit,
     onMove: () -> Unit,
     onSearchTerm: (String, Int) -> Unit,
-    onRelated: (Long) -> Unit,
     onLikeSynced: (Boolean,Long) -> Unit,
 ) {
-    var showingRelated by remember(album.id) { mutableStateOf(false) }
-    if(showingRelated) PikaDiscover(gateway,{showingRelated=false},related=album.id) {
-        showingRelated=false
-        onRelated(it)
-    }
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
-    var comments by rememberSaveable(album.id) { mutableStateOf(false) }
+    var detailTab by rememberSaveable(album.id) { mutableStateOf(0) }
+    val comments = detailTab == 1
+    var recommendations by remember(album.id, gateway) { mutableStateOf<List<CatalogItem>?>(null) }
+    var recommendationFailed by remember(album.id, gateway) { mutableStateOf(false) }
+    var recommendationRetry by remember(album.id) { mutableStateOf(0) }
+    LaunchedEffect(album.id, gateway, detailTab, recommendationRetry) {
+        if (detailTab != 2 || recommendations != null) return@LaunchedEffect
+        recommendationFailed = false
+        try {
+            recommendations = gateway.recommendations(album.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            recommendationFailed = true
+        }
+    }
+    val relatedScroll = rememberLazyListState()
     var chapterPage by rememberSaveable(album.id) { mutableStateOf(1) }
     var commentPage by rememberSaveable(album.id) { mutableStateOf(1) }
     var newestFirst by rememberSaveable(album.id) { mutableStateOf(false) }
@@ -114,29 +139,46 @@ internal fun AlbumScreen(
     var commentPageCount by rememberSaveable(album.id) { mutableStateOf(1) }
     var posting by remember(album.id) { mutableStateOf(false) }
     val tabsIndex = if (album.description.isBlank()) 1 else 2
-    val totalPages = pageCountFor(album.chapters.size, chapterPageSize)
+    LaunchedEffect(progress,account?.uid,album.id,album.chapters) {
+        try { progress.catalog(account?.uid,album) }
+        catch(e: CancellationException) {throw e}
+        catch(_: Exception) {toast.show("章节目录保存失败",ToastTone.Failure)}
+    }
+    val chapterRecords by produceState(emptyList<ChapterRecord>(),progress,account?.uid,album.id) {
+        ReadingProgress.changes.collect { value=progress.chapters(account?.uid,album.id) }
+    }
+    var readFilter by rememberSaveable(album.id) { mutableStateOf("全部") }
+    var marking by remember { mutableStateOf(false) }
+    var chapterMenu by remember { mutableStateOf<ChapterLink?>(null) }
+    val recordsById = remember(chapterRecords) { chapterRecords.associateBy { it.chapter } }
+    val filtered = album.chapters.filter { when(readFilter) {
+        "未读" -> recordsById[it.id]?.read != true
+        "已读" -> recordsById[it.id]?.read == true
+        else -> true
+    } }
+    val totalPages = pageCountFor(filtered.size, chapterPageSize)
     val page = chapterPage.coerceIn(1, totalPages)
     val start = (page - 1) * chapterPageSize
-    val end = minOf(album.chapters.size, start + chapterPageSize)
-    val chapters = if (newestFirst) album.chapters.asReversed().subList(start, end) else album.chapters.subList(start, end)
+    val end = minOf(filtered.size, start + chapterPageSize)
+    val chapters = if (newestFirst) filtered.asReversed().subList(start, end) else filtered.subList(start, end)
     val chapterListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var pendingChapter by remember(album.id) { mutableStateOf<ChapterOpening?>(null) }
-    var retryChapter by remember(album.id) { mutableStateOf<ChapterOpening?>(null) }
     var chapterJob by remember(album.id) { mutableStateOf<Job?>(null) }
 
     fun requestChapter(request: ChapterOpening) {
         if (!enabled || pendingChapter?.targetId == request.targetId) return
         chapterJob?.cancel()
         pendingChapter = request
-        retryChapter = null
         chapterJob = scope.launch {
             try {
                 request.open()
             } catch (canceled: CancellationException) {
                 throw canceled
-            } catch (_: Exception) {
-                if (pendingChapter === request) retryChapter = request
+            } catch (error: Exception) {
+                if (pendingChapter === request) toast.show(
+                    if (error is EntryImageFailure) "页面图片加载失败，可重新点击阅读" else "打开阅读器失败，可重新点击阅读",
+                    ToastTone.Failure)
             } finally {
                 if (pendingChapter === request) pendingChapter = null
             }
@@ -146,6 +188,44 @@ internal fun AlbumScreen(
     fun openChapter(chapter: ChapterLink) =
         requestChapter(ChapterOpening(chapter.id) { onChapter(chapter) })
 
+    var downloadRequest by remember(album.id) { mutableStateOf<Pair<Boolean, List<ChapterLink>>?>(null) }
+    var confirmingDownload by remember(album.id) { mutableStateOf(false) }
+    downloadRequest?.let { (wholeBook, chapters) ->
+        JasmineDialog(
+            title = if (wholeBook) "下载整本漫画？" else "下载所选章节？",
+            onDismissRequest = { downloadRequest = null },
+            dismissEnabled = !confirmingDownload,
+            actions = { dismiss ->
+                TextButton(enabled = !confirmingDownload, onClick = dismiss) { Text("取消") }
+                SettingsGlassButton("确认下载", confirmingDownload, "正在加入下载队列",
+                    enabled = enabled && !confirmingDownload, modifier = Modifier.width(104.dp)) {
+                    if (!confirmingDownload) {
+                        confirmingDownload = true
+                        scope.launch {
+                            try {
+                                onConfirmedDownload(chapters)
+                                downloadRequest = null
+                                toast.show("已加入下载队列", ToastTone.Success)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                downloadRequest = null
+                                toast.show("加入下载队列失败，请重试", ToastTone.Failure)
+                            } finally {
+                                confirmingDownload = false
+                            }
+                        }
+                    }
+                }
+            },
+            content = {
+                Text(album.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val count = if (wholeBook) "共" else "已选择"
+                Text("$count ${chapters.size} 章，将加入下载队列。")
+            },
+        )
+    }
+
     val overview: LazyListScope.() -> Unit = {
         item {
             Column(Modifier.fillMaxWidth().padding(bottom = if (comments) 0.dp else 6.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -153,13 +233,13 @@ internal fun AlbumScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
                         BookCover(album.id, gateway, format = CoverFormat.Detail)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(Modifier.fillMaxWidth().heightIn(min = if (account != null && album.favorite != null) 48.dp else 0.dp), verticalAlignment = Alignment.Top) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                                 val titleStyle = MaterialTheme.typography.headlineSmall
                                 Text(
-                                    album.title, Modifier.weight(1f).padding(end = if (account != null && album.favorite != null) 48.dp else 0.dp),
-                                    style = titleStyle.copy(fontSize = (titleStyle.fontSize.value - 4).sp,
-                                        lineHeight = (titleStyle.lineHeight.value - 4).sp),
-                                    fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    album.title, Modifier.weight(1f),
+                                    style = titleStyle.copy(fontSize = 18.sp,
+                                        lineHeight = 24.sp),
+                                    fontWeight = FontWeight.Normal, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
 
                             }
@@ -169,67 +249,45 @@ internal fun AlbumScreen(
                             if (album.tags.isNotEmpty()) AlbumSearchTerms(
                                 album.tags, " · ", MaterialTheme.typography.labelMedium, enabled && !posting, maxLines = 3,
                             ) { onSearchTerm(it, 3) }
-                            if (account != null && album.favorite == true) {
-                                TextButton(enabled = enabled, onClick = onMove) { Text("移动收藏") }
-                            }
                         }
                     }
-                    val favorite = album.favorite
-                    if (account != null && favorite != null) {
-                        IconButton(
-                            onClick = onFavorite,
-                            enabled = enabled,
-                            modifier = Modifier.align(Alignment.TopEnd).size(48.dp).semantics {
-                                contentDescription = if (favorite) "取消收藏" else "加入收藏"
-                            },
-                        ) {
-                            JasmineIcon(
-                                if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
-                                color = when {
-                                    !enabled -> colors.onSurface.copy(alpha = 0.38f)
-                                    favorite -> LocalActionIconColors.current.favorite
-                                    else -> colors.onSurfaceVariant
-                                },
-                            )
-                        }
-                    }
+
                 }
-                TextButton(enabled=enabled,onClick={showingRelated=true}) { Text("相关推荐") }
                 key(account?.uid) {
                     PikaShelfActions(album,account)
                     PikaLike(album,gateway,enabled && account!=null,onLikeSynced)
                 }
-                val compactPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
-                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(
-                        onClick = { firstChapter?.let(::openChapter) },
-                        enabled = enabled && firstChapter != null && pendingChapter?.targetId != firstChapter.id,
-                        modifier = Modifier.width(80.dp).height(36.dp),
-                        contentPadding = compactPadding,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.secondaryContainer,
-                            contentColor = colors.onSecondaryContainer,
-                        ),
-                    ) {
-                        Text("从零开始")
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onResume?.let { requestChapter(ChapterOpening(0L, it)) } },
-                        enabled = enabled && onResume != null && pendingChapter?.targetId != 0L,
-                        modifier = Modifier.width(80.dp).height(36.dp),
-                        contentPadding = compactPadding,
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text("继续阅读")
-                    }
+                Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val actionColors = LocalActionIconColors.current
+                    AlbumActionIcon(
+                        JasmineGlyph.ReadBeginning, "从零开始",
+                        enabled && firstChapter != null && pendingChapter?.targetId != firstChapter.id,
+                        actionColors.read,
+                        waiting = firstChapter != null && pendingChapter?.targetId == firstChapter.id,
+                    ) { firstChapter?.let { chapter -> requestChapter(ChapterOpening(chapter.id) { onChapter(chapter) }) } }
+                    AlbumActionIcon(
+                        JasmineGlyph.Play, "继续阅读",
+                        enabled && onResume != null && pendingChapter?.targetId != 0L,
+                        actionColors.continueRead, waiting = pendingChapter?.targetId == 0L,
+                    ) { onResume?.let { requestChapter(ChapterOpening(0L, it)) } }
                     Spacer(Modifier.weight(1f))
-                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty()) {
-                        onDownload(album.chapters)
+                    val favorite = album.favorite == true
+                    val canFavorite = enabled && account != null && album.favorite != null && !favoriteBusy
+                    AlbumActionIcon(
+                        JasmineGlyph.FolderMove, if (favorite) "移动收藏夹" else "收藏后可移动收藏夹",
+                        canFavorite && favorite, actionColors.moveFavorite, onClick = onMove,
+                    )
+                    AlbumActionIcon(
+                        if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+                        if (favorite) "取消收藏" else "收藏", canFavorite,
+                        if (favorite) actionColors.favorite else colors.onSurfaceVariant,
+                        waiting = favoriteBusy, onClick = onFavorite,
+                    )
+                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty(), iconSize = 24.dp) {
+                        downloadRequest = true to album.chapters
                     }
-                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "批量下载", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size) {
-                        onDownload(selectedChapters)
+                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "下载所选章节", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size, iconSize = 24.dp) {
+                        downloadRequest = false to selectedChapters
                     }
                 }
             }
@@ -247,17 +305,58 @@ internal fun AlbumScreen(
         }
         item(key = "detail-tabs") {
             Column {
+                val dateFormat = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()) }
+                val dates = listOfNotNull(album.published?.let { "发布 ${dateFormat.format(java.util.Date(it))}" },
+                    album.updated?.let { "更新 ${dateFormat.format(java.util.Date(it))}" }).joinToString(" · ")
+                if (dates.isNotEmpty()) Text(dates, style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.height(40.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    JasmineTab("章节 ${album.chapters.size}", !comments, onClick = { comments = false }, enabled = !posting)
+                    JasmineTab("章节 ${album.chapters.size}", detailTab == 0, onClick = { detailTab = 0 }, enabled = !posting)
                     JasmineTab("评论", comments, onClick = {
                         chapterJob?.cancel()
                         pendingChapter = null
-                        comments = true
+                        detailTab = 1
                     })
+                    JasmineTab("推荐", detailTab == 2, onClick = { detailTab = 2 }, enabled = !posting)
                 }
                 HorizontalDivider(color = colors.outlineVariant)
             }
         }
+    }
+    if (detailTab == 2) {
+        LazyColumn(state = relatedScroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            overview()
+            val relatedItems = recommendations.orEmpty()
+            if (relatedItems.isEmpty()) item {
+                Box(Modifier.fillMaxWidth().heightIn(min = 120.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        recommendationFailed -> JasmineRetryButton("推荐", onRetry = { recommendationRetry++ })
+                        recommendations == null -> JasmineLoadingDots("正在加载推荐")
+                        else -> Text("暂无推荐")
+                    }
+                }
+            }
+            items(relatedItems.chunked(4), key = { row -> row.first().id }) { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { related ->
+                        Column(Modifier.weight(1f).clickable(enabled = enabled && !posting,
+                            interactionSource = null, indication = null) { onRelated(related) }) {
+                            BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
+                                BookCover(related.id, gateway, Modifier.matchParentSize(), fadeIn = true,
+                                    size = androidx.compose.ui.unit.IntSize(constraints.maxWidth, constraints.maxHeight))
+                            }
+                            Text(related.title, Modifier.padding(top = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelLarge)
+                            if (related.author.isNotBlank()) Text(related.author, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+        return
     }
     if (comments) {
         Discussion(
@@ -270,6 +369,22 @@ internal fun AlbumScreen(
         )
         return
     }
+    fun mark(ids: List<Long>, read: Boolean) {
+        if(marking)return
+        marking=true
+        scope.launch {
+            try {progress.mark(account?.uid,album.id,ids,read);chapterMenu=null}
+            catch(e: CancellationException){throw e}
+            catch(_: Exception){toast.show("标记失败，请重试",ToastTone.Failure)}
+            finally{marking=false}
+        }
+    }
+    chapterMenu?.let { chapter ->
+        JasmineDialog(chapter.title,{chapterMenu=null},dismissEnabled=!marking,actions={
+            TextButton(enabled=!marking,onClick={mark(listOf(chapter.id),true)}){Text("标为已读")}
+            TextButton(enabled=!marking,onClick={mark(listOf(chapter.id),false)}){Text("标为未读")}
+        })
+    }
     DetailPagedLayout(pagination = {
         DetailPagination(page, totalPages, enabled = enabled, onPage = {
             chapterPage = it
@@ -278,7 +393,7 @@ internal fun AlbumScreen(
             }
         })
     }) { footerHeight ->
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = chapterListState,
                 modifier = Modifier.fillMaxSize(),
@@ -289,8 +404,8 @@ internal fun AlbumScreen(
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically) {
                         if (chapters.isNotEmpty()) {
-                            val first = if (newestFirst) album.chapters.size - start else start + 1
-                            val last = if (newestFirst) album.chapters.size - end + 1 else end
+                            val first = if (newestFirst) filtered.size - start else start + 1
+                            val last = if (newestFirst) filtered.size - end + 1 else end
                             Text("第 $first–$last 话", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                         } else Text("暂无章节", color = colors.onSurfaceVariant)
                         TextButton(onClick = {
@@ -300,7 +415,16 @@ internal fun AlbumScreen(
                         }, enabled = chapters.isNotEmpty()) { Text(if (newestFirst) "倒序" else "正序") }
                     }
                 }
-                items(chapters) { chapter ->
+                item {
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        JasmineSelect(listOf("全部","未读","已读").map{it to it},readFilter){readFilter=it;chapterPage=1}
+                        if(selectedIds.isNotEmpty()) {
+                            TextButton(enabled=!marking,onClick={mark(selectedIds.toList(),true)}){Text("标为已读")}
+                            TextButton(enabled=!marking,onClick={mark(selectedIds.toList(),false)}){Text("标为未读")}
+                        }
+                    }
+                }
+                items(chapters,key={it.id}) { chapter ->
                     Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 1.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             ChapterCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
@@ -309,11 +433,14 @@ internal fun AlbumScreen(
                             }
                             Box(
                                 Modifier.weight(1f).heightIn(min = 48.dp)
-                                    .clickable(enabled = enabled && pendingChapter?.targetId != chapter.id,
-                                        role = Role.Button) { openChapter(chapter) }.padding(horizontal = 4.dp),
+                                    .combinedClickable(enabled = enabled && pendingChapter?.targetId != chapter.id,
+                                        role = Role.Button, onLongClick = {chapterMenu=chapter}) { openChapter(chapter) }.padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.CenterStart,
                             ) {
-                                Text(chapter.title, style = detailChapterTextStyle(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Box(Modifier.fillMaxWidth()) {
+                                    Text((if(recordsById[chapter.id]?.read==true) "✓ " else if(recordsById.containsKey(chapter.id)) "◦ " else "") + chapter.title,
+                                        Modifier.fillMaxWidth(), style = detailChapterTextStyle(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                             AlbumDownloadIcon(JasmineGlyph.Download, "下载章节", enabled) { onDownload(listOf(chapter)) }
                         }
@@ -321,18 +448,7 @@ internal fun AlbumScreen(
                     }
                 }
             }
-            val retry = retryChapter
-            if (pendingChapter != null || retry != null) {
-                val layout = chapterListState.layoutInfo
-                val chapterHeader = layout.visibleItemsInfo.firstOrNull { it.index == tabsIndex + 1 }
-                val headerBottom = chapterHeader?.let { it.offset + it.size - layout.viewportStartOffset } ?: 0
-                val top = with(LocalDensity.current) { headerBottom.coerceAtLeast(0).toDp() }
-                    .coerceAtMost((maxHeight - 48.dp).coerceAtLeast(0.dp))
-                Box(Modifier.matchParentSize().padding(top = top), contentAlignment = Alignment.Center) {
-                    if (pendingChapter != null) JasmineLoadingLine("正在打开章节", width = 22.dp)
-                    else if (retry != null) JasmineRetryButton("章节", enabled = enabled) { requestChapter(retry) }
-                }
-            }
+
         }
     }
 }
@@ -357,13 +473,36 @@ private fun AlbumSearchTerms(
 }
 
 @Composable
-private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    IconButton(onClick = onClick, enabled = enabled,
-        modifier = Modifier.size(48.dp).semantics { contentDescription = if (count > 0) "$description，已选 ${count} 话" else description }) {
-        BadgedBox(badge = { if (count > 0) Badge { Text(count.toString()) } }) {
-            JasmineIcon(icon, Modifier.size(20.dp),
-                color = if (enabled) LocalActionIconColors.current.download else colors.onSurface.copy(alpha = 0.38f))
+private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0,
+    iconSize: androidx.compose.ui.unit.Dp = 20.dp, onClick: () -> Unit) {
+    val colors = LocalActionIconColors.current
+    AlbumActionIcon(icon, description, enabled,
+        if (icon == JasmineGlyph.DownloadBatch) colors.downloadBatch else colors.download,
+        count = count, iconSize = iconSize, onClick = onClick)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AlbumActionIcon(
+    icon: JasmineGlyph, description: String, enabled: Boolean, tint: Color,
+    waiting: Boolean = false, count: Int = 0, iconSize: androidx.compose.ui.unit.Dp = 24.dp, onClick: () -> Unit,
+) {
+    val label = if (count > 0) "$description，已选 $count 话" else description
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(onClick = onClick, enabled = enabled,
+            modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
+            if (waiting && loadingHasWaited(150)) {
+                JasmineLoadingDots("正在$description")
+            } else {
+                BadgedBox(badge = { if (count > 0) Badge { Text(count.toString()) } }) {
+                    JasmineIcon(icon, Modifier.size(iconSize),
+                        color = if (enabled) tint else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
+                }
+            }
         }
     }
 }

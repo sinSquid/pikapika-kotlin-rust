@@ -53,8 +53,9 @@ internal enum class NetworkRoute(val title: String, val defaultOrigin: String, v
     val key: String get() = name.lowercase(Locale.ROOT)
 }
 
-internal data class NetworkSettings(val api: String = "", val images: String = "", val proxy: String = "") {
-    fun encode(): String = JSONObject().put("api", api).put("images", images).put("proxy", proxy).toString()
+internal data class NetworkSettings(val api: String = "", val images: String = "", val proxy: String = "",
+    val periodic: Boolean = false, val minutes: Int = 15) {
+    fun encode(): String = JSONObject().put("api", api).put("images", images).put("proxy", proxy).put("periodic", periodic).put("minutes", minutes).toString()
 
     fun origin(route: NetworkRoute): String = when (route) {
         NetworkRoute.Api -> api
@@ -74,15 +75,17 @@ internal data class NetworkSettings(val api: String = "", val images: String = "
         val checkedImages = if (images.isBlank()) "" else httpsOrigin(images) ?: return null
         val checkedProxy = proxy.trim()
         if (!validProxy(checkedProxy)) return null
-        return NetworkSettings(checkedApi, checkedImages, checkedProxy)
+        return copy(api = checkedApi, images = checkedImages, proxy = checkedProxy)
     }
 
     companion object {
+        val intervals = listOf(5, 15, 30)
         const val key = "network"
 
         fun decode(raw: String?): NetworkSettings = runCatching {
             val json = JSONObject(raw ?: "{}")
-            NetworkSettings(json.optString("api"), json.optString("images"), json.optString("proxy"))
+            NetworkSettings(json.optString("api"), json.optString("images"), json.optString("proxy"), json.optBoolean("periodic"),
+                json.optInt("minutes").takeIf { it in intervals } ?: 15)
                 .validated() ?: NetworkSettings()
         }.getOrDefault(NetworkSettings())
 
@@ -165,9 +168,70 @@ private fun JSONObject.origins(key: String): List<String> {
     return (0 until values.length()).mapNotNull { httpsOrigin(values.optString(it, "")) }.distinct()
 }
 
-private data class RouteMeasurement(val milliseconds: Long, val httpStatus: Int) {
-    val usable: Boolean get() = httpStatus in 200..299
-    val label: String get() = "$milliseconds ms · HTTP $httpStatus"
+internal data class RouteMeasurement(val milliseconds: Long, val firstByte: Long, val transfer: Long) {
+    val label get() = if (milliseconds < 0) "限流冷却中" else "${milliseconds} ms · 首字节 ${firstByte} / 传输 ${transfer} ms"
+}
+internal data class RouteChoice(val settings: NetworkSettings, val samples: Map<Pair<NetworkRoute, String>, RouteMeasurement?>) {
+    fun forAutomaticUse(current: NetworkSettings, allowApi: Boolean): NetworkSettings =
+        if (allowApi) settings else settings.copy(api = current.api)
+}
+
+// Called on the main dispatcher; probes themselves run on IO.
+internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineScope,
+    private val probe: suspend (NetworkSettings, NetworkRoute) -> JSONObject) {
+    private val flights = mutableMapOf<Pair<NetworkSettings, RouteDirectory>, kotlinx.coroutines.Deferred<RouteChoice>>()
+    fun cancelBackgroundWork() {
+        flights.values.toList().forEach { it.cancel() }
+        flights.clear()
+    }
+
+    private val permits = Semaphore(2)
+
+    suspend fun measure(base: NetworkSettings, route: NetworkRoute, host: String): RouteMeasurement? = permits.withPermit {
+        try {
+            val data = probe(base.withOrigin(route, host), route)
+            RouteMeasurement(data.getLong("milliseconds"), data.getLong("first_byte_ms"), data.getLong("transfer_ms"))
+        } catch (e: CancellationException) { throw e }
+        catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1, 0, 0) else null }
+        catch (_: Exception) { null }
+    }
+
+    suspend fun choose(base: NetworkSettings, routes: RouteDirectory): RouteChoice {
+        val key = base to routes
+        flights[key]?.let { return it.await() }
+        val flight = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { evaluate(base, routes) }
+        flights[key] = flight
+        flight.invokeOnCompletion { flights.remove(key, flight) }
+        flight.start()
+        return flight.await()
+    }
+
+    private suspend fun evaluate(base: NetworkSettings, routes: RouteDirectory): RouteChoice = coroutineScope {
+        val results = NetworkRoute.entries.flatMap { route ->
+            val selected = base.origin(route)
+            (listOf(selected) + routes.hosts(route, selected)).distinct().map { host ->
+                async { (route to host) to measure(base, route, host) }
+            }
+        }.awaitAll().toMap().toMutableMap()
+        var best = base
+        for (route in NetworkRoute.entries) {
+            val current = base.origin(route)
+            if (results[route to current]?.milliseconds == -1L) continue
+            val winner = results.filter { it.key.first == route && (it.value?.milliseconds ?: -1) >= 0 }
+                .minByOrNull { it.value!!.milliseconds } ?: continue
+            val host = winner.key.second
+            fun improves(sample: RouteMeasurement, baseline: RouteMeasurement?) =
+                baseline == null || sample.milliseconds < baseline.milliseconds &&
+                    sample.milliseconds <= baseline.milliseconds * 0.8
+            if (host == current || !improves(winner.value!!, results[route to current])) continue
+            val baseline = measure(base, route, current)
+            val confirmed = measure(base, route, host)
+            results[route to current] = baseline
+            results[route to host] = confirmed
+            if (confirmed != null && confirmed.milliseconds >= 0 && baseline?.milliseconds != -1L && improves(confirmed, baseline)) best = best.withOrigin(route, host)
+        }
+        RouteChoice(best, results)
+    }
 }
 
 @Composable
@@ -177,8 +241,8 @@ internal fun NetworkDialog(
     loadDirectory: suspend () -> RouteDirectory,
     saveDirectory: suspend (RouteDirectory) -> Unit,
     refresh: suspend (NetworkSettings) -> RouteRefresh,
-    probe: suspend (NetworkSettings, NetworkRoute) -> JSONObject,
-    clearCache: suspend () -> Unit,
+    optimizer: RouteOptimizer,
+    recommendation: String?,
     onSave: suspend (NetworkSettings) -> Unit,
 ) {
     var settings by remember { mutableStateOf(saved) }
@@ -210,24 +274,13 @@ internal fun NetworkDialog(
         }
     }
 
-    suspend fun measureRoute(base: NetworkSettings, route: NetworkRoute, origin: String): RouteMeasurement? {
-        return try {
-            val result = probe(base.withOrigin(route, origin), route)
-            RouteMeasurement(result.getLong("milliseconds"), result.getInt("status"))
-        } catch (canceled: CancellationException) {
-            throw canceled
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     fun measure(route: NetworkRoute, origin: String) {
         if (operation != null || measuring != null) return
         val key = route to origin
         measuring = key
         scope.launch {
             try {
-                measurements = measurements + (key to measureRoute(settings, route, origin))
+                measurements = measurements + (key to optimizer.measure(settings, route, origin))
             } finally {
                 measuring = null
             }
@@ -235,36 +288,14 @@ internal fun NetworkDialog(
     }
 
     suspend fun selectBest(routes: RouteDirectory) {
-        val startingSettings = settings
-        val candidates = NetworkRoute.entries.associateWith { route ->
-            val selected = startingSettings.origin(route)
-            // Prefer the current choice when the measured times tie.
-            (listOf(selected) + routes.hosts(route, selected)).distinct()
-        }
-        val permits = Semaphore(4)
-        val results = coroutineScope {
-            candidates.flatMap { (route, hosts) ->
-                hosts.map { origin ->
-                    async { (route to origin) to permits.withPermit { measureRoute(startingSettings, route, origin) } }
-                }
-            }.awaitAll().toMap()
-        }
-        measurements = results
-
-        val unavailable = mutableListOf<String>()
-        var best = startingSettings
-        for ((route, hosts) in candidates) {
-            val fastest = hosts.mapNotNull { origin ->
-                val result = results[route to origin]
-                if (result?.usable == true) origin to result.milliseconds else null
-            }.minByOrNull { it.second }
-            if (fastest == null) unavailable += route.title
-            else best = best.withOrigin(route, fastest.first)
-        }
-        settings = best
+        val starting = settings
+        val choice = optimizer.choose(starting, routes)
+        measurements = choice.samples
+        settings = choice.settings
+        val unavailable = NetworkRoute.entries.filter { route -> choice.samples.none { it.key.first == route && (it.value?.milliseconds ?: -1) >= 0 } }.map { it.title }
         toast.show(
             when (unavailable.size) {
-                0 -> "已选优，保存后生效"
+                0 -> if (choice.settings == starting) "已检测，保留当前线路" else "已选优，保存后生效"
                 1 -> "${unavailable.single()}无可用线路，另一组已选优"
                 else -> "两组均无可用线路"
             },
@@ -310,12 +341,7 @@ internal fun NetworkDialog(
                         toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
                     }
                 }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
-                TextButton(enabled = !busy, colors = actionColors, onClick = {
-                    runOperation("清理阅读缓存") {
-                        clearCache()
-                        toast.show("已清理阅读缓存", ToastTone.Success)
-                    }
-                }) { JasmineActionLabel("清理阅读缓存", operation == "清理阅读缓存", "正在清理阅读缓存") }
+
             }
         },
         actions = { dismiss ->
@@ -325,6 +351,15 @@ internal fun NetworkDialog(
             }
         },
     ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("定时寻优", Modifier.weight(1f))
+            androidx.compose.material3.Switch(settings.periodic, { settings = settings.copy(periodic = it) }, enabled = !busy)
+        }
+        if (settings.periodic) SettingsNumberSelect("检查间隔", NetworkSettings.intervals, settings.minutes,
+            !busy, "分钟", false) { settings = settings.copy(minutes = it) }
+        if (recommendation != null && recommendation != saved.origin(NetworkRoute.Api)) {
+            Text("推荐 API 线路 ${recommendation.removePrefix("https://")}", style = MaterialTheme.typography.bodySmall)
+        }
         val routeRowHeight = 52.dp
         val maxVisibleRoutes = 5
         for (route in NetworkRoute.entries) {

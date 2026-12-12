@@ -37,6 +37,7 @@ internal fun JasmineDialog(
     inWindow: Boolean = false,
     toast: JasmineToastState? = null,
     settingsWidth: Boolean = false,
+    maxHeight: ModalSize? = ModalLayout().maxHeight,
     footerTools: (@Composable () -> Unit)? = null,
     actions: (@Composable RowScope.(() -> Unit) -> Unit)? = null,
     content: (@Composable ColumnScope.(() -> Unit) -> Unit)? = null,
@@ -44,7 +45,7 @@ internal fun JasmineDialog(
     JasmineModal(
         onDismissRequest = onDismissRequest,
         layout = ModalLayout(width = if (settingsWidth) ModalSize.Fraction(0.85f) else ModalLayout().width,
-            maxWidth = if (settingsWidth) null else ModalLayout().maxWidth, contentPadding = PaddingValues(20.dp),
+            maxHeight = maxHeight, maxWidth = if (settingsWidth) null else ModalLayout().maxWidth, contentPadding = PaddingValues(20.dp),
             viewport = if (inWindow) ModalViewport.Window else ModalViewport.SafeArea),
         inWindow = inWindow,
         dismissEnabled = dismissEnabled,

@@ -1,5 +1,27 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.text.Html
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Box
@@ -52,6 +74,7 @@ import org.json.JSONObject
 
 private data class CommentLine(val id: Long?, val user: String, val username: String, val avatar: String, val text: String, val depth: Int, val spoiler: Boolean)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Discussion(
     gateway: ReaderGateway, album: Long, account: AccountSession?, toast: JasmineToastState,
@@ -66,6 +89,10 @@ internal fun Discussion(
     var failed by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<CommentLine?>(null) }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var focusReply by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun sendComment() {
@@ -136,19 +163,49 @@ internal fun Discussion(
     }) { footerHeight ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.exclude(
+                WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout))),
             contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, bottom = footerHeight + 14.dp, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             overview()
             item(key = "comment-input") {
                 if (account != null) {
-                    Column {
-                        reply?.let { item -> TextButton(onClick = { reply = null }) { Text("回复 ${item.user} · 取消") } }
-                        OutlinedTextField(draft, { draft = it.take(3000) }, modifier = Modifier.fillMaxWidth(),
-                            label = { Text("评论内容") }, minLines = 1, maxLines = 3, enabled = !sending)
-                        Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) {
-                            JasmineActionLabel("提交评论", sending, "正在提交评论")
+                    val editorRegion = remember { BringIntoViewRequester() }
+                    val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
+                    LaunchedEffect(focused, imeHeight) {
+                        if (focused && imeHeight > 0) editorRegion.bringIntoView()
+                    }
+                    Column(Modifier.bringIntoViewRequester(editorRegion)) {
+                        val colors = MaterialTheme.colorScheme
+                        reply?.let { item ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("回复 @${item.user}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                ShelfIconButton(JasmineGlyph.Close, "取消回复", !sending) { reply = null }
+                            }
+                        }
+                        BasicTextField(draft, { draft = it.take(3000) },
+                            modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }
+                                .semantics { contentDescription = "评论内容" }, enabled = !sending, maxLines = 3,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                            cursorBrush = SolidColor(colors.primary),
+                            decorationBox = { field ->
+                                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp)
+                                    .background(colors.surfaceContainerLow, MaterialTheme.shapes.small)
+                                    .border(1.dp, colors.outlineVariant.copy(alpha = if (focused) 0.85f else 0.55f), MaterialTheme.shapes.small)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (draft.isEmpty()) Text("评论内容", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                                    field()
+                                }
+                            })
+                        SettingsGlassButton("提交评论", sending, "正在提交评论", !sending && draft.isNotBlank(),
+                            Modifier.width(112.dp), ::sendComment)
+                        LaunchedEffect(focusReply) {
+                            if (focusReply) {
+                                focus.requestFocus()
+                                keyboard?.show()
+                                focusReply = false
+                            }
                         }
                     }
                 }
@@ -195,7 +252,7 @@ internal fun Discussion(
                                 if (account != null && comment.id != null) {
                                     TextButton(enabled = !sending, onClick = {
                                         reply = comment
-                                        scope.launch { listState.scrollToItem(tabsIndex + 1) }
+                                        scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
                                     }) { Text("回复") }
                                 }
                             }

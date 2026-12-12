@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -18,7 +19,7 @@ internal data class SeenAlbum(val id: Long, val title: String)
 internal data class SearchEntry(val query: String, val field: Int, val order: String)
 internal data class HistorySnapshot(val albums: List<SeenAlbum>, val searches: List<SearchEntry>, val positions: List<ReadingPosition>)
 
-internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_reading.db", null, 2) {
+internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_reading.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE reading_progress (
@@ -32,11 +33,90 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             )""".trimIndent(),
         )
         createHistory(db)
+        createChapterRecords(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion == 1 && newVersion == 2) createHistory(db)
-        else error("Unsupported reading progress schema upgrade $oldVersion → $newVersion")
+        if (oldVersion < 2) createHistory(db)
+        if (oldVersion < 3) createChapterRecords(db)
+    }
+
+    companion object { val changes = kotlinx.coroutines.flow.MutableStateFlow(0L) }
+
+    private fun createChapterRecords(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE chapter_progress(account INTEGER NOT NULL, album INTEGER NOT NULL,
+            chapter INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,
+            updated INTEGER NOT NULL, PRIMARY KEY(account,album,chapter))""")
+        db.execSQL("""CREATE TABLE chapter_catalog(account INTEGER NOT NULL, album INTEGER NOT NULL,
+            chapter INTEGER NOT NULL, PRIMARY KEY(account,album,chapter))""")
+        db.execSQL("""CREATE TABLE bookmarks(account INTEGER NOT NULL, album INTEGER NOT NULL,
+            chapter INTEGER NOT NULL, page INTEGER NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL, preview_path TEXT,
+            PRIMARY KEY(account,album,chapter,page))""")
+    }
+
+    suspend fun catalog(account: Long?, album: Album) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("chapter_catalog", "account=? AND album=?", arrayOf((account ?: 0L).toString(), album.id.toString()))
+            for (chapter in album.chapters) db.execSQL("INSERT INTO chapter_catalog VALUES(?,?,?)",
+                arrayOf(account ?: 0L, album.id, chapter.id))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changes.update { it + 1 }
+    }
+
+    suspend fun catalogs(account: Long?): Map<Long, List<Long>> = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery("SELECT album,chapter FROM chapter_catalog WHERE account=? ORDER BY rowid",
+            arrayOf((account ?: 0L).toString())).use { c ->
+            val result = mutableMapOf<Long, MutableList<Long>>()
+            while (c.moveToNext()) result.getOrPut(c.getLong(0)) { mutableListOf() }.add(c.getLong(1))
+            result
+        }
+    }
+
+    suspend fun recentReadTimes(account: Long?): Map<Long, Long> = withContext(Dispatchers.IO) {
+        readableDatabase.query("reading_progress", arrayOf("album_id", "updated_at"), "account_id=?",
+            arrayOf((account ?: 0L).toString()), null, null, null).use { cursor ->
+            buildMap { while (cursor.moveToNext()) put(cursor.getLong(0), cursor.getLong(1)) }
+        }
+    }
+
+    suspend fun chapters(account: Long?, album: Long? = null): List<ChapterRecord> = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery("SELECT album,chapter,page,is_read,updated FROM chapter_progress WHERE account=?" +
+            (if (album == null) "" else " AND album=?"),
+            listOfNotNull((account ?: 0L).toString(), album?.toString()).toTypedArray()).use { c ->
+            buildList { while(c.moveToNext()) add(ChapterRecord(c.getLong(0),c.getLong(1),c.getInt(2),c.getInt(3)!=0,c.getLong(4))) }
+        }
+    }
+
+    suspend fun mark(account: Long?, album: Long, chapters: List<Long>, read: Boolean) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (chapter in chapters) {
+                db.execSQL("INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated) VALUES(?,?,?,?)",
+                    arrayOf(account ?: 0L,album,chapter,System.currentTimeMillis()))
+                db.execSQL("UPDATE chapter_progress SET is_read=? WHERE account=? AND album=? AND chapter=?",
+                    arrayOf(if(read) 1 else 0,account ?: 0L,album,chapter))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changes.update { it + 1 }
+    }
+
+    suspend fun bookmarks(account: Long?, album: Long): List<PageBookmark> = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery("SELECT chapter,page,title,updated,preview_path FROM bookmarks WHERE account=? AND album=? ORDER BY updated DESC",
+            arrayOf((account ?: 0L).toString(),album.toString())).use { c ->
+            buildList { while(c.moveToNext()) add(PageBookmark(c.getLong(0),c.getInt(1),c.getString(2),c.getLong(3),c.getString(4))) }
+        }
+    }
+
+    suspend fun bookmark(account: Long?, album: Long, entry: PageBookmark, add: Boolean) = withContext(Dispatchers.IO) {
+        if (add) writableDatabase.execSQL("INSERT OR REPLACE INTO bookmarks VALUES(?,?,?,?,?,?,?)",
+            arrayOf(account ?: 0L,album,entry.chapter,entry.page,entry.title,entry.updated,entry.previewPath))
+        else writableDatabase.delete("bookmarks","account=? AND album=? AND chapter=? AND page=?",
+            arrayOf((account ?: 0L).toString(),album.toString(),entry.chapter.toString(),entry.page.toString()))
     }
 
     private fun createHistory(db: SQLiteDatabase) {
@@ -137,7 +217,17 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             put("page", position.page)
             put("updated_at", System.currentTimeMillis())
         }
-        check(writableDatabase.insertWithOnConflict("reading_progress", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            check(db.insertWithOnConflict("reading_progress", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+            db.execSQL("INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated) VALUES(?,?,?,?)",
+                arrayOf(account ?: 0L,position.albumId,position.chapterId,System.currentTimeMillis()))
+            db.execSQL("UPDATE chapter_progress SET page=?,updated=? WHERE account=? AND album=? AND chapter=?",
+                arrayOf(position.page,System.currentTimeMillis(),account ?: 0L,position.albumId,position.chapterId))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        changes.update { it + 1 }
     }
 
     suspend fun deletePosition(account: Long?, album: Long) = withContext(Dispatchers.IO) {
@@ -162,3 +252,6 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             }
         }
 }
+
+internal data class ChapterRecord(val album: Long, val chapter: Long, val page: Int, val read: Boolean, val updated: Long)
+internal data class PageBookmark(val chapter: Long, val page: Int, val title: String, val updated: Long = System.currentTimeMillis(), val previewPath: String? = null)

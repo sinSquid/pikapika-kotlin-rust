@@ -3,6 +3,7 @@ package app.jasmine.nativeclient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
@@ -23,7 +24,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 internal enum class ReaderLayout(val label: String) {
-    Scroll("连续滚动"), Gallery("单页画廊"), Spread("双页画廊"), ZoomScroll("自由缩放滚动"),
+    Scroll("连续滚动"), Gallery("单页画廊"), ZoomScroll("自由缩放滚动"),
 }
 
 internal enum class ReaderDirection(val label: String) {
@@ -37,19 +38,31 @@ internal data class DisplaySettings(
     val layout: ReaderLayout = ReaderLayout.Scroll,
     val direction: ReaderDirection = ReaderDirection.Vertical,
     val startupImage: String? = null,
+    val showPageNumber: Boolean = true,
+    val thumbnails: Boolean = true,
+    val doubleTap: Boolean = true,
+    val onlineScreens: Int = 1,
+    val offlineScreens: Int = 1,
 ) {
     fun encode(): String = JSONObject().put("theme", theme.name).put("layout", layout.name)
-        .put("direction", direction.name).put("startup", startupImage).toString()
+        .put("direction", direction.name).put("startup", startupImage).put("showPageNumber", showPageNumber)
+        .put("thumbnails", thumbnails).put("doubleTap", doubleTap)
+        .put("onlineScreens", onlineScreens).put("offlineScreens", offlineScreens).toString()
 
     companion object {
+        val screenOptions = listOf(1, 3, 5, 8)
         const val key = "display"
         fun decode(raw: String?): DisplaySettings = runCatching {
             val json = JSONObject(raw ?: "{}")
             DisplaySettings(
                 AppTheme.entries.firstOrNull { it.name == json.optString("theme") } ?: AppTheme.Auto,
-                ReaderLayout.entries.firstOrNull { it.name == json.optString("layout") } ?: ReaderLayout.Scroll,
+                if (json.optString("layout") == "Spread") ReaderLayout.Gallery else ReaderLayout.entries.firstOrNull { it.name == json.optString("layout") } ?: ReaderLayout.Scroll,
                 ReaderDirection.entries.firstOrNull { it.name == json.optString("direction") } ?: ReaderDirection.Vertical,
                 json.optString("startup").takeIf { it.isNotBlank() },
+                json.optBoolean("showPageNumber", true),
+                json.optBoolean("thumbnails", true), json.optBoolean("doubleTap", true),
+                json.optInt("onlineScreens").takeIf { it in screenOptions } ?: 1,
+                json.optInt("offlineScreens").takeIf { it in screenOptions } ?: 1,
             )
         }.getOrDefault(DisplaySettings())
     }
@@ -68,6 +81,7 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
         onDismissRequest = close,
         inWindow = inReader,
         settingsWidth = true,
+        maxHeight = ModalSize.Fraction(0.80f),
         toast = toast,
         dismissEnabled = !busy,
         scrollable = true,
@@ -84,11 +98,23 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
             })
         },
     ) {
+        Text("应用外观", style = MaterialTheme.typography.labelLarge)
         PreferenceSelect("主题", AppTheme.entries.map { it to it.label }, option.theme, !busy) { option = option.copy(theme = it) }
-        PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, !busy) { option = option.copy(layout = it) }
-        PreferenceSelect("阅读方向", ReaderDirection.entries.map { it to it.label }, option.direction, !busy) { option = option.copy(direction = it) }
         if (option.startupImage != null) {
             TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
+        }
+        Text("阅读与操作", style = MaterialTheme.typography.labelLarge)
+        PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, !busy) { option = option.copy(layout = it) }
+        PreferenceSelect("阅读方向", ReaderDirection.entries.map { it to it.label }, option.direction, !busy) { option = option.copy(direction = it) }
+        ReaderSwitch("显示阅读进度", option.showPageNumber, !busy) { option = option.copy(showPageNumber = it) }
+        ReaderSwitch("显示缩略图条", option.thumbnails, !busy) { option = option.copy(thumbnails = it) }
+        ReaderSwitch("双击放大与还原", option.doubleTap, !busy) { option = option.copy(doubleTap = it) }
+        Text("图片预载", style = MaterialTheme.typography.labelLarge)
+        SettingsNumberSelect("在线预载距离", DisplaySettings.screenOptions, option.onlineScreens, !busy, "屏", false) {
+            option = option.copy(onlineScreens = it)
+        }
+        SettingsNumberSelect("本地预载距离", DisplaySettings.screenOptions, option.offlineScreens, !busy, "屏", false) {
+            option = option.copy(offlineScreens = it)
         }
     }
 }
@@ -110,4 +136,14 @@ private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, 
                 SettingsExpandArrow(open)
             }
         }, onSelect = choose)
+}
+
+
+@Composable
+private fun ReaderSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        androidx.compose.material3.Switch(checked, onChange, enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = label })
+    }
 }

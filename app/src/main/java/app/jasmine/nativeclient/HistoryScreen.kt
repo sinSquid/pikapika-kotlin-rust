@@ -29,7 +29,7 @@ internal enum class HistoryGroup(val label: String, val records: String, val tab
 internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, account: Long?, cached: MutableState<HistorySnapshot?>, onAlbum: (Long) -> Unit,
     onSearch: (SearchEntry) -> Unit, onResume: (ReadingPosition) -> Unit, bottomPadding: Dp,
     toast: JasmineToastState, onCleared: (ReadingProgress.ClearedGroup) -> Unit,
-    openingPosition: ReadingPosition? = null, refreshKey: Int = 0) {
+    refreshKey: Int = 0) {
     var revision by remember { mutableIntStateOf(0) }
     var snapshot by cached
     var readFailed by remember { mutableStateOf(false) }
@@ -53,7 +53,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
     if (data == null) {
         Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
             if (readFailed) JasmineRetryIcon("历史记录加载失败，点击重试") { revision++ }
-            else JasmineLoadingLine("正在读取历史")
+            else JasmineLoadingDots("正在读取历史")
         }
         return
     }
@@ -114,12 +114,14 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                                 .semantics { contentDescription = "查看 ${item.albumTitle} 详情" }, contentAlignment = Alignment.Center) {
                                 HistoryCover(gateway, item.albumId)
                             }
-                            Row(Modifier.weight(1f).heightIn(min = 51.dp)
-                                .clickable(enabled = !saving, role = Role.Button) { onResume(item) }.padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                HistoryTitle(item.albumTitle, Modifier.weight(1f))
-                                if (openingPosition == item && loadingHasWaited(150)) JasmineLoadingLine("正在准备续读", delayMillis = 0)
-                                else Text("第 ${item.page + 1} 页", style = MaterialTheme.typography.labelMedium)
+                            Box(
+                                Modifier.weight(1f).heightIn(min = 51.dp)
+                                    .clickable(enabled = !saving, role = Role.Button) { onResume(item) }.padding(horizontal = 8.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    HistoryTitle(item.albumTitle, Modifier.weight(1f))
+                                    Text("第 ${item.page + 1} 页", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }

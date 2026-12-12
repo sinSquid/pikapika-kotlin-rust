@@ -16,6 +16,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -32,6 +41,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -52,6 +63,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private val downloadFilters = listOf("全部", "排队中", "下载中", "已暂停", "已完成", "失败", "待恢复")
+private val readingFilters = listOf("全部", "未读", "阅读中", "已读")
+private val shelfSorts = listOf("默认", "最近下载", "最近阅读", "作品名")
+
 private data class OfflineRemoval(val entries: List<DownloadEntry>, val entireBook: Boolean)
 
 @Composable
@@ -65,15 +80,90 @@ internal fun OfflineShelf(
     retry: (DownloadKey) -> Unit,
     delete: suspend (List<DownloadKey>) -> Unit,
     bottomPadding: Dp,
-    openingChapter: DownloadKey? = null,
+    progress: ReadingProgress, preferences: PrivatePreferences, pause: suspend (List<DownloadKey>) -> Unit,
+    resume: suspend (List<DownloadKey>) -> Unit, cancel: suspend (List<DownloadKey>) -> Unit,
 ) {
     val entries by produceState(emptyList<DownloadEntry>(), store, account) {
         OfflineStore.changes.collect { value = withContext(Dispatchers.IO) { store.list(account) } }
     }
     // TODO: Restore the shelf import and export entries when file transfers are requested again.
-    val books = remember(entries) { entries.groupBy { it.key.album }.values.toList() }
+    var query by rememberSaveable(account) { mutableStateOf("") }
+    var filter by rememberSaveable(account) { mutableStateOf("全部") }
+    var readFilter by rememberSaveable(account) { mutableStateOf("全部") }
+    var sorting by rememberSaveable(account) { mutableStateOf("默认") }
+    var loadedPreferences by remember(account) { mutableStateOf(false) }
+    var showQueue by remember { mutableStateOf(false) }
+    var showSearch by rememberSaveable(account) { mutableStateOf(false) }
+    var catalogs by remember(account) { mutableStateOf(emptyMap<Long,List<Long>>()) }
+    var recent by remember(account) { mutableStateOf(emptyMap<Long, Long>()) }
+    val records by produceState(emptyList<ChapterRecord>(),progress,account) {
+        ReadingProgress.changes.collect {
+            value = progress.chapters(account)
+            catalogs = progress.catalogs(account)
+            recent = progress.recentReadTimes(account)
+        }
+    }
+    LaunchedEffect(account) {
+        val raw = preferences.load("shelf:$account")
+        runCatching { org.json.JSONObject(raw ?: "{}") }.getOrNull()?.let {
+            val downloaded = it.optString("filter")
+            val reading = it.optString("read")
+            val order = it.optString("sort")
+            filter = if (downloaded == "有失败") "失败" else downloaded.takeIf { value -> value in downloadFilters } ?: "全部"
+            readFilter = reading.takeIf { value -> value in readingFilters } ?: "全部"
+            sorting = if (order == "标题升序") "作品名" else order.takeIf { value -> value in shelfSorts } ?: "默认"
+        }
+        loadedPreferences=true
+    }
+    LaunchedEffect(filter,readFilter,sorting,loadedPreferences) {
+        if(loadedPreferences) try { preferences.save("shelf:$account",org.json.JSONObject().put("filter",filter).put("read",readFilter).put("sort",sorting).toString()) }
+        catch(e: CancellationException) { throw e }
+        catch(_: Exception) { android.util.Log.w("JasmineShelf", "Unable to persist shelf filters") }
+    }
+    val groups = remember(entries) { entries.groupBy { it.key.album } }
+    val byKey = remember(entries) { entries.associateBy { it.key } }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val candidates = remember(groups, query, filter, readFilter, sorting, records, catalogs, recent) {
+        val states = records.associateBy { it.album to it.chapter }
+        val matching = groups.mapNotNull { (album, chapters) ->
+            if (!chapters.first().albumTitle.contains(query.trim(), ignoreCase = true)) return@mapNotNull null
+            val order = catalogs[album]?.withIndex()?.associate { it.value to it.index }.orEmpty()
+            chapters.filter { chapter ->
+                val state = when (chapter.state) {
+                    "queued" -> "排队中"
+                    "running" -> "下载中"
+                    "paused" -> "已暂停"
+                    "ready" -> "已完成"
+                    "failed" -> "失败"
+                    "account" -> "待恢复"
+                    else -> ""
+                }
+                val record = states[album to chapter.key.chapter]
+                val reading = when {
+                    record == null -> "未读"
+                    record.read -> "已读"
+                    else -> "阅读中"
+                }
+                (filter == "全部" || filter == state) && (readFilter == "全部" || readFilter == reading)
+            }.takeIf { it.isNotEmpty() }?.sortedWith(compareBy({ order[it.key.chapter] ?: Int.MAX_VALUE }, { it.key.chapter }))
+        }
+        val sorted = when (sorting) {
+            "作品名" -> matching.sortedBy { it.first().albumTitle.lowercase(java.util.Locale.ROOT) }
+            "最近阅读" -> matching.sortedByDescending { recent[it.first().key.album] ?: 0L }
+            "最近下载" -> matching.sortedByDescending { group -> groups.getValue(group.first().key.album).maxOf { it.created } }
+            else -> matching
+        }
+        sorted.map { chapters -> chapters.map { it.key } }
+    }
+    val latestCandidates by rememberUpdatedState(candidates)
+    var visibleKeys by remember(account, query, filter, readFilter, sorting) { mutableStateOf(candidates) }
+    LaunchedEffect(listState, account, query, filter, readFilter, sorting) {
+        snapshotFlow { if (listState.isScrollInProgress) null else latestCandidates }.collect {
+            if (it != null) visibleKeys = it
+        }
+    }
+    val books = visibleKeys.mapNotNull { keys -> keys.mapNotNull(byKey::get).takeIf { it.isNotEmpty() } }
     var expandedBooks by rememberSaveable(account) { mutableStateOf(longArrayOf()) }
     val viewConfiguration = LocalViewConfiguration.current
     val coverViewConfiguration = remember(viewConfiguration) {
@@ -130,6 +220,25 @@ internal fun OfflineShelf(
         )
     }
 
+    if (showQueue) DownloadQueue(entries, { showQueue=false }, pause, resume, cancel)
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal=jasmineGutter),verticalAlignment=Alignment.CenterVertically) {
+            Text("离线书架",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+            IconButton(onClick={showSearch=!showSearch},modifier=Modifier.semantics{contentDescription="搜索离线书架"}) {JasmineIcon(JasmineGlyph.Search)}
+            IconButton(onClick={showQueue=true},modifier=Modifier.semantics{contentDescription="下载队列"}) {JasmineIcon(JasmineGlyph.Download)}
+        }
+        if (showSearch) OfflineShelfSearch(query, { query = it })
+        Row(Modifier.fillMaxWidth().padding(horizontal = jasmineGutter), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(Modifier.weight(1f)) {
+                ShelfSelect("下载状态", JasmineGlyph.Download, downloadFilters, filter) { if (it != filter) { filter = it; listState.requestScrollToItem(0) } }
+            }
+            Box(Modifier.weight(1f)) {
+                ShelfSelect("阅读状态", JasmineGlyph.ReadOffline, readingFilters, readFilter) { if (it != readFilter) { readFilter = it; listState.requestScrollToItem(0) } }
+            }
+            Box(Modifier.weight(1f)) {
+                ShelfSelect("排序", JasmineGlyph.SortOrder, shelfSorts, sorting) { if (it != sorting) { sorting = it; listState.requestScrollToItem(0) } }
+            }
+        }
     if (entries.isEmpty()) {
         Column(
             Modifier.fillMaxWidth().padding(horizontal = jasmineGutter, vertical = 36.dp),
@@ -140,10 +249,13 @@ internal fun OfflineShelf(
             Text("暂无离线书籍", style = MaterialTheme.typography.titleMedium)
             Text("可以从作品详情下载。", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
-        return
+    } else {
+    if(books.isEmpty()) {
+        Text("无匹配书籍",Modifier.padding(jasmineGutter))
+        TextButton(onClick={query="";filter="全部";readFilter="全部";listState.requestScrollToItem(0)}){Text("清除条件")}
     }
-
     LazyColumn(
+        modifier = Modifier.weight(1f),
         state = listState,
         contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 12.dp + bottomPadding),
         verticalArrangement = Arrangement.Top,
@@ -152,7 +264,8 @@ internal fun OfflineShelf(
             val book = chapters.first()
             val albumId = book.key.album
             val expanded = albumId in expandedBooks
-            val downloaded = chapters.count { it.state == "ready" }
+            val allChapters = groups[albumId].orEmpty()
+            val downloaded = allChapters.count { it.state == "ready" }
             item(key = "book:$albumId") {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(
@@ -180,13 +293,14 @@ internal fun OfflineShelf(
                         ) {
                             Text(book.albumTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("已下载 $downloaded / ${chapters.size} 章", color = colors.onSurfaceVariant,
+                            Text(if (filter != "全部" || readFilter != "全部") "匹配 ${chapters.size} / 共 ${allChapters.size} 章"
+                                 else "已下载 $downloaded / ${allChapters.size} 章", color = colors.onSurfaceVariant,
                                 style = MaterialTheme.typography.labelMedium)
                         }
                     }
                     ShelfIconButton(JasmineGlyph.BookTrash, "删除漫画 ${book.albumTitle}", canAct, iconColors.delete) {
                         failed = false
-                        removal = OfflineRemoval(chapters, entireBook = true)
+                        removal = OfflineRemoval(allChapters, entireBook = true)
                     }
                 }
             }
@@ -194,6 +308,7 @@ internal fun OfflineShelf(
                 val (icon, description) = when (chapter.state) {
                     "ready" -> JasmineGlyph.Check to "已下载"
                     "failed" -> JasmineGlyph.Warning to "下载失败"
+                    "paused" -> JasmineGlyph.Clock to "已暂停"
                     "account" -> JasmineGlyph.Lock to "账号或线路不匹配"
                     "running" -> JasmineGlyph.Download to "下载中"
                     else -> JasmineGlyph.Clock to "等待下载"
@@ -218,16 +333,10 @@ internal fun OfflineShelf(
                     Text(chapter.chapterTitle, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium)
                     if (chapter.state == "ready") {
-                        if (openingChapter == chapter.key && loadingHasWaited(150)) {
-                            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                                JasmineLoadingLine("正在准备离线阅读", delayMillis = 0)
-                            }
-                        } else {
-                            ShelfIconButton(JasmineGlyph.Play, "离线阅读 ${chapter.chapterTitle}", canAct, iconColors.read) { open(chapter) }
-                        }
+                        ShelfIconButton(JasmineGlyph.Play, "离线阅读 ${chapter.chapterTitle}", canAct, iconColors.read) { open(chapter) }
                     } else if (chapter.state == "failed") {
                         ShelfIconButton(JasmineGlyph.Refresh, "重试下载 ${chapter.chapterTitle}", canAct, iconColors.download) { retry(chapter.key) }
-                    } else if (chapter.state == "account") {
+                    } else if (chapter.state in setOf("account","paused")) {
                         ShelfIconButton(JasmineGlyph.Play, "恢复下载 ${chapter.chapterTitle}", canAct) { retry(chapter.key) }
                     } else {
                         Spacer(Modifier.width(48.dp))
@@ -240,6 +349,56 @@ internal fun OfflineShelf(
                 HorizontalDivider(Modifier.padding(start = 24.dp), color = colors.outlineVariant.copy(alpha = 0.45f))
             }
             item(key = "divider:$albumId") { HorizontalDivider(color = colors.outlineVariant) }
+        }
+    }
+    }
+    }
+}
+
+
+@Composable
+internal fun ShelfSelect(label: String, icon: JasmineGlyph, options: List<String>, selected: String, enabled: Boolean = true, compact: Boolean = false, choose: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val tint = if (selected == options.first()) colors.onSurfaceVariant else colors.primary
+    JasmineSelect(options.map { it to it }, selected, enabled = enabled, expanded = expanded, onExpandedChange = { expanded = it },
+        anchor = { current, enabled, open ->
+            Row((if (compact) Modifier else Modifier.fillMaxWidth()).heightIn(min = 48.dp)
+                .clickable(interactionSource = null, indication = null, enabled = enabled, role = Role.Button, onClick = open)
+                .semantics { contentDescription = "$label，$current"; stateDescription = if (expanded) "已展开" else "已收起" }
+                .padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                JasmineIcon(icon, Modifier.size(16.dp), color = tint)
+                Text(current, if (compact) Modifier else Modifier.weight(1f), color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium)
+                SettingsExpandArrow(expanded)
+            }
+        }, onSelect = choose)
+}
+
+
+@Composable
+private fun OfflineShelfSearch(query: String, onChange: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.small
+    var focused by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().padding(horizontal = jasmineGutter).heightIn(min = 48.dp)) {
+        Box(Modifier.matchParentSize().padding(vertical = 4.dp)
+            .background(colors.surfaceContainerLow, shape)
+            .border(1.dp, if (focused) lerp(colors.outlineVariant, colors.outline, 0.25f) else colors.outlineVariant, shape))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(query, onChange, Modifier.weight(1f).onFocusChanged { focused = it.isFocused }
+                .semantics { contentDescription = "搜索离线书籍" }, singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                cursorBrush = SolidColor(colors.primary),
+                decorationBox = { input ->
+                    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) Text("搜索离线书籍", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        input()
+                    }
+                })
+            ShelfIconButton(JasmineGlyph.Close, "清除离线书架搜索", query.isNotEmpty()) { onChange("") }
         }
     }
 }

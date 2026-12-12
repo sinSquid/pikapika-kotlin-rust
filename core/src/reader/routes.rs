@@ -34,6 +34,8 @@ pub struct RouteDirectory {
 pub struct ConnectionStatus {
     milliseconds: u64,
     status: u16,
+    first_byte_ms: u64,
+    transfer_ms: u64,
 }
 
 impl ReaderClient {
@@ -63,27 +65,67 @@ impl ReaderClient {
 
     pub fn probe_route(&self, kind: RouteKind) -> Result<ConnectionStatus, ReaderError> {
         let start = Instant::now();
-        let status = match kind {
+        let (mut response, stamp) = match kind {
             RouteKind::Api => {
-                self.route_settings(&self.api_origin, None)?;
-                200
+                self.ensure_session()?;
+                let url = self
+                    .api_origin
+                    .join("categories/filter")
+                    .map_err(|_| ReaderError::Configuration)?;
+                let (request, stamp) = self.signed_request(url, false, None)?;
+                (
+                    request
+                        .query(&[("page", "1"), ("order", ""), ("c", ""), ("o", "mr")])
+                        .send()?,
+                    Some(stamp),
+                )
             }
             RouteKind::Images => {
-                let logo = self
+                let url = self
                     .image_origin
-                    .join("media/logo/new_logo.png")
+                    .join("media/photos/438516/00001.webp")
                     .map_err(|_| ReaderError::Configuration)?;
-                self.http
-                    .head(logo)
-                    .timeout(ROUTE_TIMEOUT)
-                    .send()?
-                    .status()
-                    .as_u16()
+                (self.send_bound(self.http.get(url).header("Accept", "image/*")
+                    .header("Referer", self.api_origin.as_str()).header("X-Requested-With", "com.JMComic3.app"))?, None)
             }
         };
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return Err(read_body(response, API_RESPONSE_LIMIT).unwrap_err());
+        }
+        let mut first = [0; 1];
+        std::io::Read::read_exact(&mut response, &mut first)?;
+        let first_byte_ms = start.elapsed().as_millis() as u64;
+        let mut bytes = Vec::from(first);
+        let limit = if stamp.is_some() { API_RESPONSE_LIMIT } else { super::IMAGE_RESPONSE_LIMIT };
+        bytes.extend(read_body(response, limit - 1)?);
+        let milliseconds = start.elapsed().as_millis() as u64;
+        if let Some(stamp) = stamp {
+            let payload = api_data(&bytes, &stamp)?;
+            if !payload
+                .get("content")
+                .or_else(|| payload.get("list"))
+                .is_some_and(Value::is_array)
+            {
+                return Err(ReaderError::Response);
+            }
+            let catalog: super::ApiCatalog =
+                serde_json::from_value(payload).map_err(|_| ReaderError::Response)?;
+            catalog.into_page()?;
+        } else {
+            let reader =
+                image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
+            let (w, h) = reader.into_dimensions().map_err(|_| ReaderError::Image)?;
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > super::MAX_IMAGE_PIXELS {
+                return Err(ReaderError::Image);
+            }
+            image::load_from_memory(&bytes).map_err(|_| ReaderError::Image)?;
+        }
         Ok(ConnectionStatus {
-            milliseconds: start.elapsed().as_millis() as u64,
+            milliseconds,
             status,
+            first_byte_ms,
+            transfer_ms: milliseconds - first_byte_ms,
         })
     }
 

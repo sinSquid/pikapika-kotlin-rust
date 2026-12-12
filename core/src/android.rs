@@ -19,7 +19,7 @@ struct ActiveClient {
     client: Arc<ReaderClient>,
 }
 
-static CLIENT: Mutex<Option<ActiveClient>> = Mutex::new(None);
+static CLIENTS: Mutex<Vec<ActiveClient>> = Mutex::new(Vec::new());
 
 enum DispatchError {
     Message(String),
@@ -43,7 +43,11 @@ impl DispatchError {
         match self {
             Self::Message(message) => json!({"error": message}),
             Self::Api(error) => {
-                let failure = match &error {
+                let (cause, chapter_data) = match &error {
+                    ReaderError::ChapterData(inner) => (inner.as_ref(), true),
+                    other => (other, false),
+                };
+                let mut failure = match cause {
                     ReaderError::Network(source) if source.is_timeout() => json!({"kind": "timeout"}),
                     ReaderError::ResponseTimeout => json!({"kind": "timeout"}),
                     ReaderError::Network(source) if source.is_connect() => json!({"kind": "connection"}),
@@ -55,6 +59,7 @@ impl DispatchError {
                     ReaderError::Response | ReaderError::ResponseTooLarge => json!({"kind": "response"}),
                     _ => json!({"kind": "other"}),
                 };
+                if chapter_data { failure["stage"] = json!("chapter_data"); }
                 json!({"error": error.to_string(), "api_failure": failure})
             }
         }
@@ -142,13 +147,13 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
     match request.operation {
         Operation::ProbeRoute { kind } => {
             let client = ReaderClient::new(api, images, request.proxy.as_deref())
-                .map_err(|error| error.to_string())?;
-            return serde_json::to_value(client.probe_route(kind).map_err(|error| error.to_string())?)
+                .map_err(DispatchError::Api)?;
+            return serde_json::to_value(client.probe_route(kind).map_err(DispatchError::Api)?)
                 .map_err(|_| "invalid reader response".into());
         }
         Operation::RefreshRoutes => {
             let client = ReaderClient::new(api, images, request.proxy.as_deref())
-                .map_err(|error| error.to_string())?;
+                .map_err(DispatchError::Api)?;
             return serde_json::to_value(client.refresh_routes())
                 .map_err(|_| "invalid reader response".into());
         }
@@ -156,39 +161,32 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
     }
     if let Operation::Login { username, password } = &request.operation {
         let client = ReaderClient::new(api, images, request.proxy.as_deref())
-            .map_err(|error| error.to_string())?;
+            .map_err(DispatchError::Api)?;
         return serde_json::to_value(
             client
                 .login(username, password)
-                .map_err(|error| error.to_string())?,
+                .map_err(DispatchError::Api)?,
         )
         .map_err(|_| "invalid reader response".into());
     }
     let client = {
-        let mut active = CLIENT.lock().map_err(|_| "reader unavailable")?;
-        if let Some(existing) = active.as_ref().filter(|value| {
-            value.api == api
-                && value.images == images
-                && value.proxy == request.proxy
-                && value.session == request.session
+        let mut active = CLIENTS.lock().map_err(|_| "reader unavailable")?;
+        if let Some(index) = active.iter().position(|value| {
+            value.api == api && value.images == images && value.proxy == request.proxy && value.session == request.session
         }) {
-            Arc::clone(&existing.client)
+            let entry = active.remove(index);
+            let client = Arc::clone(&entry.client);
+            active.push(entry);
+            client
         } else {
-            let client = Arc::new(
-                ReaderClient::with_session(
-                    api,
-                    images,
-                    request.proxy.as_deref(),
-                    request.session.as_ref(),
-                )
-                .map_err(|error| error.to_string())?,
-            );
-            *active = Some(ActiveClient {
-                api: api.into(),
-                images: images.into(),
-                proxy: request.proxy,
-                session: request.session,
-                client: Arc::clone(&client),
+            let client = Arc::new(ReaderClient::with_session(api, images, request.proxy.as_deref(), request.session.as_ref())
+                .map_err(DispatchError::Api)?);
+            // Drop obsolete session snapshots for this account without affecting in-flight requests.
+            active.retain(|entry| !request.session.as_ref().is_some_and(|session|
+                entry.session.as_ref().is_some_and(|old| old.uid == session.uid && old.origin == session.origin)));
+            if active.len() >= 4 { active.remove(0); }
+            active.push(ActiveClient {
+                api: api.into(), images: images.into(), proxy: request.proxy, session: request.session, client: Arc::clone(&client),
             });
             client
         }
@@ -207,7 +205,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         } => serde_json::to_value(
             client
                 .discussion_login(&website, &username, &password)
-                .map_err(|error| error.to_string())?,
+                .map_err(DispatchError::Api)?,
         ),
         Operation::PublishComment {
             website,
@@ -219,7 +217,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         } => {
             client
                 .publish_comment(&website, &web_session, album, &text, reply, &author)
-                .map_err(|error| error.to_string())?;
+                .map_err(DispatchError::Api)?;
             Ok(json!({"success": true}))
         }
         Operation::WeeklyOptions => {
@@ -230,7 +228,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             .map_err(DispatchError::Api)?),
         Operation::Comments { album, page } => Ok(client
             .comments(album, page)
-            .map_err(|error| error.to_string())?),
+            .map_err(DispatchError::Api)?),
         Operation::DailyCheckInStatus { day } => {
             Ok(json!({"signed":client.daily_check_in_status(day).map_err(DispatchError::Api)?}))
         }
@@ -265,10 +263,10 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             serde_json::to_value(client.album(id).map_err(DispatchError::Api)?)
         }
         Operation::Cover { id, cache } => Ok(
-            json!({"path": client.cover(id, Path::new(&cache)).map_err(|error| error.to_string())?}),
+            json!({"path": client.cover(id, Path::new(&cache)).map_err(DispatchError::Api)?}),
         ),
         Operation::Avatar { name, cache } => Ok(
-            json!({"path": client.avatar(&name, Path::new(&cache)).map_err(|error| error.to_string())?}),
+            json!({"path": client.avatar(&name, Path::new(&cache)).map_err(DispatchError::Api)?}),
         ),
         Operation::Chapter { album, chapter } => serde_json::to_value(
             client
@@ -282,7 +280,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         } => serde_json::to_value(
             client
                 .page_file(&chapter, index, Path::new(&cache))
-                .map_err(|error| error.to_string())?,
+                .map_err(DispatchError::Api)?,
         ),
     };
     response.map_err(|_| "invalid reader response".into())

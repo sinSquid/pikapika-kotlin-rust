@@ -158,15 +158,20 @@ private val jasmineTypography = Typography().let { type ->
     )
 }
 
-internal data class ActionIconColors(val delete: Color, val read: Color, val download: Color, val favorite: Color)
+internal data class ActionIconColors(
+    val delete: Color, val read: Color, val download: Color, val favorite: Color,
+    val continueRead: Color, val moveFavorite: Color, val downloadBatch: Color,
+)
 
 private val lightActionIcons = ActionIconColors(
     delete = Color(0xFFA45E60), read = Color(0xFF4E7464),
-    download = Color(0xFF567298), favorite = Color(0xFF9A6379),
+    download = Color(0xFF567298), favorite = Color(0xFFE5484D),
+    continueRead = Color(0xFF397C70), moveFavorite = Color(0xFF78679E), downloadBatch = Color(0xFF437F8C),
 )
 private val darkActionIcons = ActionIconColors(
     delete = Color(0xFFFFADB2), read = Color(0xFF8AD7B4),
     download = Color(0xFFAAC7FF), favorite = Color(0xFFF6A8CA),
+    continueRead = Color(0xFF81D7C0), moveFavorite = Color(0xFFC9B7EF), downloadBatch = Color(0xFF8BCFDD),
 )
 internal val LocalActionIconColors = staticCompositionLocalOf { lightActionIcons }
 
@@ -289,6 +294,19 @@ internal fun JasmineGlass(
 }
 
 @Composable
+internal fun JasminePageLoading(waiting: Boolean) {
+    if (!waiting || !loadingHasWaited(150)) return
+    androidx.compose.ui.window.Popup(
+        alignment = Alignment.Center,
+        properties = androidx.compose.ui.window.PopupProperties(
+            focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false,
+        ),
+    ) {
+        JasmineLoadingOverlay()
+    }
+}
+
+@Composable
 internal fun JasmineLoadingOverlay() {
     Box(
         Modifier.fillMaxSize()
@@ -304,18 +322,18 @@ internal fun JasmineLoadingOverlay() {
     ) {
         JasmineGlass(shape = RoundedCornerShape(18.dp), dialog = true) {
             Box(Modifier.size(84.dp, 44.dp), contentAlignment = Alignment.Center) {
-                JasmineLoadingLine("正在加载", width = 44.dp, delayMillis = 0)
+                JasmineLoadingDots("正在加载", width = 44.dp, delayMillis = 0)
             }
         }
     }
 }
 
 internal enum class JasmineGlyph {
-    Clock, Lock, Warning, ClearGroup,
+    Clock, Lock, Warning, Pause, ClearGroup,
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
-    Favorite, FavoriteFilled, Download, DownloadBatch, ChapterList, Info,
-    FolderManage, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
-    CalendarTime, SortOrder, Star, Refresh, Check, CategoryGrid, Bell,
+    Favorite, FavoriteFilled, Bookmark, BookmarkFilled, Download, DownloadBatch, ChapterList, Info,
+    FolderManage, FolderMove, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
+    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning, CategoryGrid, Bell,
 }
 
 internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
@@ -388,6 +406,10 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(13f to 13f, 14f to 21f, 20f to 21f, 21f to 13f)
                 shape(15f to 13f, 15f to 11f, 18f to 11f, 18f to 13f)
             }
+            JasmineGlyph.Pause -> {
+                shape(9f to 5f, 9f to 19f)
+                shape(15f to 5f, 15f to 19f)
+            }
             JasmineGlyph.Clock -> {
                 drawCircle(color, 8f * scale, point(12f, 12f), style = stroke)
                 shape(12f to 7f, 12f to 12f, 15f to 14f)
@@ -412,6 +434,10 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(6f to 6f, 18f to 18f)
                 shape(18f to 6f, 6f to 18f)
             }
+            JasmineGlyph.ReadBeginning -> {
+                drawArc(color, 217f, -307f, false, point(4f, 4f), Size(16f * scale, 16f * scale), style = stroke)
+                shape(15.5f to 0.8f, 12f to 4f, 15.5f to 7.2f)
+            }
             JasmineGlyph.Play -> shape(8f to 5f, 19f to 12f, 8f to 19f, closed = true)
             JasmineGlyph.Favorite, JasmineGlyph.FavoriteFilled -> {
                 val heart = Path().apply {
@@ -424,6 +450,18 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 }
                 if (glyph == JasmineGlyph.FavoriteFilled) drawPath(heart, color)
                 else drawPath(heart, color, style = stroke)
+            }
+            JasmineGlyph.Bookmark, JasmineGlyph.BookmarkFilled -> {
+                val bookmark = Path().apply {
+                    moveTo(6f * scale, 3f * scale)
+                    lineTo(18f * scale, 3f * scale)
+                    lineTo(18f * scale, 21f * scale)
+                    lineTo(12f * scale, 17f * scale)
+                    lineTo(6f * scale, 21f * scale)
+                    close()
+                }
+                if (glyph == JasmineGlyph.BookmarkFilled) drawPath(bookmark, color)
+                else drawPath(bookmark, color, style = stroke)
             }
             JasmineGlyph.Download -> {
                 shape(12f to 3.5f, 12f to 14.5f)
@@ -459,6 +497,11 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(6f to 8f, 7f to 20f, 17f to 20f, 18f to 8f)
                 shape(10f to 10f, 10f to 16.5f)
                 shape(14f to 10f, 14f to 16.5f)
+            }
+            JasmineGlyph.FolderMove -> {
+                shape(3f to 19f, 3f to 5f, 9f to 5f, 12f to 8f, 21f to 8f, 21f to 19f, 3f to 19f)
+                shape(8f to 13.5f, 16f to 13.5f)
+                shape(13f to 11f, 16f to 13.5f, 13f to 16f)
             }
             JasmineGlyph.BookTrash -> {
                 shape(11f to 20f, 4f to 20f, 4f to 4f, 18f to 4f, 18f to 9f)
@@ -780,13 +823,32 @@ internal fun JasmineLoadingSurface(
 }
 
 @Composable
-internal fun JasmineLoadingLine(
+internal fun JasmineLoadingDots(
     description: String,
     width: Dp = 28.dp,
     delayMillis: Long = 150,
 ) {
-    JasmineLoadingSurface(description, Modifier.size(width, 3.dp), delayMillis) { brush ->
-        drawRoundRect(brush, cornerRadius = CornerRadius(size.height / 2))
+    val ready = loadingHasWaited(delayMillis)
+    val dotColors = listOf(Color(0xFF4285F4), Color(0xFFF9AB00), Color(0xFF34A853))
+    val phase = if (ready) rememberInfiniteTransition(label = "Loading dots").animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)), label = "Dot wave",
+    ) else null
+    val label = if (ready) Modifier.semantics {
+        contentDescription = description
+        liveRegion = LiveRegionMode.Polite
+    } else Modifier
+    Canvas(Modifier.size(width.coerceAtLeast(28.dp), 16.dp).then(label)) {
+        val time = phase?.value ?: return@Canvas
+        val radii = floatArrayOf(3f, 4f, 2.5f)
+        val centers = floatArrayOf(3f, 14f, 24.5f)
+        val start = (size.width - 27.dp.toPx()) / 2
+        for (index in 0..2) {
+            val beat = ((time - index * 0.15f + 1f) % 1f) / 0.55f
+            val lift = if (beat <= 1f) kotlin.math.sin(beat * kotlin.math.PI).toFloat().coerceAtLeast(0f) else 0f
+            drawCircle(dotColors[index].copy(alpha = 0.75f + lift * 0.25f), radii[index].dp.toPx(),
+                Offset(start + centers[index].dp.toPx(), size.height / 2 - 3.dp.toPx() * lift))
+        }
     }
 }
 
@@ -803,15 +865,20 @@ internal fun JasmineImageLoading(description: String) {
 }
 
 @Composable
-internal fun JasmineActionLabel(label: String, waiting: Boolean, description: String) {
-    Box(contentAlignment = Alignment.Center) {
-        if (waiting) {
-            Text(label, Modifier.alpha(0f).clearAndSetSemantics {})
-            JasmineLoadingLine(description, width = 26.dp)
-        } else {
-            Text(label)
-        }
+internal fun JasmineWaitingContent(
+    waiting: Boolean, description: String, modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val visible = waiting && loadingHasWaited(150)
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Box(if (visible) Modifier.alpha(0f).clearAndSetSemantics {} else Modifier) { content() }
+        if (visible) JasmineLoadingDots(description, delayMillis = 0)
     }
+}
+
+@Composable
+internal fun JasmineActionLabel(label: String, waiting: Boolean, description: String) {
+    JasmineWaitingContent(waiting, description) { Text(label) }
 }
 
 @Composable
@@ -982,7 +1049,7 @@ internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enab
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 } else if (waiting != null) {
                     Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
-                        JasmineLoadingLine(waiting, width = 38.dp)
+                        JasmineLoadingDots(waiting, width = 38.dp)
                     }
                 }
             }

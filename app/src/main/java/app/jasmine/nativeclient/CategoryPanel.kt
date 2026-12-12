@@ -89,7 +89,7 @@ internal fun CategoryPanel(
                             TextButton(onClick = onRetry, enabled = !loading) {
                                 Text(if (loading) "正在加载分类" else "重试分类")
                             }
-                        loading -> JasmineLoadingLine("正在加载分类")
+                        loading -> JasmineLoadingDots("正在加载分类")
                         else -> Text("暂无分类")
                     }
                 }
