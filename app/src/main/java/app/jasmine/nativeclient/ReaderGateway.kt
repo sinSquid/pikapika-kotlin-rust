@@ -22,9 +22,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 
-internal data class ChapterLink(val id: Long, val title: String)
+internal data class ChapterLink(val id: Long, val title: String, val remoteId: String = "")
 internal data class Album(val id: Long, val title: String, val chapters: List<ChapterLink>, val favorite: Boolean?,
-    val authors: List<String>, val description: String, val tags: List<String>, val updated:String = "")
+    val authors: List<String>, val description: String, val tags: List<String>, val updated:String = "", val liked: Boolean? = null, val likesCount: Long = 0)
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
 internal data class PageLocation(val file: File, val width: Int, val height: Int) {
@@ -207,13 +207,15 @@ internal class ReaderGateway(
             data.getString("title"),
             List(chapters.length()) { index ->
                 val chapter = chapters.getJSONObject(index)
-                ChapterLink(chapter.getLong("id"), chapter.optString("title").ifBlank { "第 ${index + 1} 章" })
+                ChapterLink(chapter.getLong("id"), chapter.optString("title").ifBlank { "第 ${index + 1} 章" }, chapter.optString("remote_id"))
             },
             if (data.isNull("favorite")) null else data.getBoolean("favorite"),
             data.getJSONArray("authors").let { List(it.length()) { index -> it.getString(index) } },
             if (data.isNull("description")) "" else data.getString("description"),
             data.getJSONArray("tags").let { List(it.length()) { index -> it.getString(index) } },
             data.optString("updated"),
+            if(data.isNull("liked")) null else data.getBoolean("liked"),
+            data.optLong("likes_count"),
         )
     }
 

@@ -202,8 +202,9 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
         }));
     }
     let (_, folders) = read_folders(path, r)?;
+    let newest_first = r["order"].as_str() != Some("da");
     let mut data = if folder == 0 {
-        let list = api.favourites(true, page)?;
+        let list = api.favourites(newest_first, page)?;
         catalog(path, list.docs, list.total)?
     } else {
         let mut n = 1;
@@ -217,7 +218,7 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
             .collect();
         if !ids.is_empty() {
             loop {
-                let list = api.favourites(true, n)?;
+                let list = api.favourites(newest_first, n)?;
                 matched.extend(list.docs.into_iter().filter(|c| ids.contains(&c.id)));
                 if n >= list.pages || matched.len() == ids.len() {
                     break;
@@ -318,9 +319,11 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
         "catalog" => {
             let f = &r["filter"];
             let sort = match r["order"].as_str() {
-                Some("mv") => Sort::MostViewed,
-                Some("tf") => Sort::MostLiked,
-                _ => Sort::Newest,
+                Some("dd" | "mr") => Sort::Newest,
+                Some("da") => Sort::Oldest,
+                Some("ld" | "tf") => Sort::MostLiked,
+                Some("vd" | "mv") => Sort::MostViewed,
+                _ => Sort::Default,
             };
             let results = match f["kind"].as_str() {
                 Some("browse") => api.comics(f["category"].as_str(), sort, page)?,
@@ -363,9 +366,9 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             loop {
                 let list = api.episodes(&id, n)?;
                 chapters.extend(
-                    list.docs
-                        .into_iter()
-                        .map(|e| json!({"id":u64::from(e.order)+1,"title":e.title})),
+                    list.docs.into_iter().map(
+                        |e| json!({"id":u64::from(e.order)+1,"title":e.title,"remote_id":e.id}),
+                    ),
                 );
                 if n >= list.pages {
                     break;
@@ -373,7 +376,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 n += 1;
             }
             Ok(
-                json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,
+                json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,"liked":detail.is_liked,"likes_count":detail.likes_count,
                 "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
             )
         }
@@ -414,6 +417,17 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 Some("low") => Quality::Low,
                 _ => Quality::Original,
             };
+            let mut ep_page = 1;
+            let remote_id = loop {
+                let eps = api.episodes(&id, ep_page)?;
+                if let Some(ep) = eps.docs.into_iter().find(|ep| ep.order == order) {
+                    break ep.id;
+                }
+                if ep_page >= eps.pages {
+                    return Err(Failure::Input("章节已不存在"));
+                }
+                ep_page += 1;
+            };
             let mut pages = Vec::new();
             let mut n = 1;
             loop {
@@ -425,7 +439,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 n += 1;
             }
             Ok(
-                json!({"album_id":album,"chapter_id":chapter,"title":format!("第 {order} 章"),"quality":quality_name(quality),"pages":pages}),
+                json!({"album_id":album,"chapter_id":chapter,"title":format!("第 {order} 章"),"remote_id":remote_id,"quality":quality_name(quality),"pages":pages}),
             )
         }
         "page" => {

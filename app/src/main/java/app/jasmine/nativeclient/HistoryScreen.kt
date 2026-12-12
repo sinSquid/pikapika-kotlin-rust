@@ -136,7 +136,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                     }
                     HistoryGroup.Searches -> items(data.searches, key = { "${it.field}:${it.order}:${it.query}" }) { item ->
                         val field = catalogSearchFields.firstOrNull { it.first == item.field }?.second.orEmpty()
-                        val order = catalogOrders.firstOrNull { it.first == item.order }?.second.orEmpty()
+                        val order = catalogOrders.firstOrNull { it.first == pikaCatalogOrder(item.order) }?.second.orEmpty()
                         val conditions = listOf(field, order).filter { it.isNotBlank() }.joinToString(" · ")
                         HistoryRow(!saving, "删除搜索 ${item.query} $conditions", {
                             mutate { progress.deleteSearch(account, item) }

@@ -69,6 +69,8 @@ pub struct Detail {
     pub creator: Option<Creator>,
 
     pub is_liked: Option<bool>,
+    #[serde(default, deserialize_with = "number")]
+    pub likes_count: u32,
     pub is_favourite: bool,
     pub allow_download: Option<bool>,
 }

@@ -14,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
@@ -21,7 +22,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -59,20 +59,28 @@ internal fun CategoryPanel(
                 }
             }
         }
+    val backdrop = LocalJasmineModalBackdrop.current
+    val blurKey = remember { Any() }
+    DisposableEffect(backdrop) {
+        backdrop?.add(blurKey, ModalGlassStyle().blurRadius)
+        onDispose { backdrop?.remove(blurKey) }
+    }
     Popup(position, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
         val opening = remember { Animatable(0f) }
         LaunchedEffect(Unit) { opening.animateTo(1f, tween(180)) }
-        Surface(
-            Modifier.width(width)
-                .height(270.dp)
-                .semantics { paneTitle = "选择分类" }
-                .graphicsLayer {
-                    alpha = opening.value
-                    translationY = -12.dp.toPx() * (1f - opening.value)
-                },
+        JasmineGlass(
+            modifier =
+                Modifier.width(width)
+                    .height(360.dp)
+                    .semantics { paneTitle = "选择分类" }
+                    .graphicsLayer {
+                        alpha = opening.value
+                        translationY = -12.dp.toPx() * (1f - opening.value)
+                    },
             shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 8.dp,
+            dialog = canBlurBackdrop && backdrop != null,
+            fillOpacity =
+                if (canBlurBackdrop && backdrop != null) 0.75f else null,
         ) {
             if (categories.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -86,46 +94,46 @@ internal fun CategoryPanel(
                     }
                 }
             } else {
-                val columns = if (width < 285.dp || density.fontScale >= 1.25f) 2 else 3
+                val columns =
+                    ((width.value - 16f) / (72f * density.fontScale.coerceAtLeast(1f)))
+                        .toInt()
+                        .coerceIn(2, 4)
                 val activeIndex = categories.indexOfFirst { it.first == selected }.coerceAtLeast(0)
                 val grid =
                     rememberLazyGridState(
                         initialFirstVisibleItemIndex = activeIndex - activeIndex % columns
                     )
                 val colors = MaterialTheme.colorScheme
-                val selection =
-                    if (colors.surface.luminance() < 0.5f) Color(0xFF543744) else Color(0xFFFCE4EC)
+                val selectedBrush =
+                    if (colors.surface.luminance() < 0.5f) {
+                        Brush.horizontalGradient(listOf(Color(0xFFFFB3CC), Color(0xFFF0A9D4)))
+                    } else {
+                        Brush.horizontalGradient(listOf(Color(0xFFA52A57), Color(0xFF86355F)))
+                    }
                 LazyVerticalGrid(
                     GridCells.Fixed(columns),
                     modifier = Modifier.fillMaxSize().selectableGroup(),
                     state = grid,
-                    contentPadding = PaddingValues(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(categories, key = { it.first }) { (id, title) ->
                         val active = id == selected
-                        Surface(
-                            modifier =
-                                Modifier.selectable(active, role = Role.Tab) { onSelect(id) },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (active) selection else Color.Transparent,
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .selectable(active, role = Role.Tab) { onSelect(id) }
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                Modifier.heightIn(min = 48.dp)
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    title,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight =
-                                        if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            }
+                            val style = MaterialTheme.typography.labelLarge
+                            Text(
+                                title,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                style = if (active) style.copy(brush = selectedBrush) else style,
+                            )
                         }
                     }
                     if (failed)

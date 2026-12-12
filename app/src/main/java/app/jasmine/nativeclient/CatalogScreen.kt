@@ -108,19 +108,19 @@ internal sealed interface CatalogQuery {
     val order: String
     fun payload(): JSONObject
 
-    data class Browse(val category: String = "", val period: String = "a", override val order: String = "mr") : CatalogQuery {
-        override fun payload(): JSONObject = JSONObject().put("kind", "browse").put("category", category).put("period", period)
+    data class Browse(val category: String = "", override val order: String = "ua") : CatalogQuery {
+        override fun payload(): JSONObject = JSONObject().put("kind", "browse").put("category", category)
     }
 
     data class Search(val query: String, val field: Int, override val order: String) : CatalogQuery {
         override fun payload(): JSONObject = JSONObject().put("kind", "search").put("query", query).put("field", field)
     }
 
-    data class Favorites(val folder: Long = 0, override val order: String = "mr") : CatalogQuery {
+    data class Favorites(val folder: Long = 0, override val order: String = "dd") : CatalogQuery {
         override fun payload(): JSONObject = JSONObject().put("kind", "favorites").put("folder", folder)
     }
 
-    data class Weekly(val category: String, val topic: String, override val order: String = "mr") : CatalogQuery {
+    data class Weekly(val category: String, val topic: String, override val order: String = "ua") : CatalogQuery {
         override fun payload(): JSONObject = JSONObject().put("kind", "weekly").put("category", category).put("topic", topic)
     }
 }
@@ -346,8 +346,18 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     }
 }
 
-internal val catalogOrders = listOf("mr" to "最新", "mv" to "最多浏览", "mp" to "最多图片", "tf" to "最多点赞")
-private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周榜", "m" to "月榜")
+internal val catalogOrders = listOf(
+    "ua" to "默认", "dd" to "最新", "da" to "最早", "ld" to "最多点赞", "vd" to "最多浏览",
+)
+private val favoriteOrders = listOf("dd" to "最新", "da" to "最早")
+
+internal fun pikaCatalogOrder(order: String?): String = when (order) {
+    "mr", "dd" -> "dd"
+    "mv", "vd" -> "vd"
+    "tf", "ld" -> "ld"
+    "da" -> "da"
+    else -> "ua"
+}
 
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
@@ -370,6 +380,15 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
 
     val blurBackdrop = canBlurBackdrop && filterMenu != null
     val layout = if (blurBackdrop) Modifier.blur(12.dp) else Modifier
+    val sortMenu: @Composable (List<Pair<String, String>>, String, (String) -> Unit) -> Unit = { options, order, select ->
+        DiscoverFilterMenu(
+            JasmineGlyph.SortOrder, "排序方式", options, order,
+            expanded = filterMenu == JasmineGlyph.SortOrder,
+            onOpen = { filterMenu = JasmineGlyph.SortOrder },
+            onDismiss = { filterMenu = null },
+            onSelect = select,
+        )
+    }
     val controls: @Composable () -> Unit = {
         if (favorites == null && onSearch != null) {
             val categoryScroll = rememberScrollState()
@@ -377,7 +396,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
             var showCategoryPanel by remember(state) { mutableStateOf(false) }
             val selectedCategory = browse.category.takeIf { state.query is CatalogQuery.Browse }
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val panelWidth = maxWidth * 0.8f
+                val panelWidth = maxWidth * 0.85f
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 52.dp)
                         .padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
@@ -473,13 +492,24 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
 
         if (favorites != null) {
             val options = (listOf(0L to "全部收藏") + state.folders).distinctBy { it.first }
-            FavoriteFolderTabs(options, favorites.folder, state.folderListState, canOpen) {
-                state.submit(favorites.copy(folder = it))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    FavoriteFolderTabs(options, favorites.folder, state.folderListState, canOpen) {
+                        state.submit(favorites.copy(folder = it))
+                    }
+                }
+                sortMenu(favoriteOrders, favorites.order) { order ->
+                    PikaApplication.saveListPreference("favorite_order", order)
+                    state.submit(favorites.copy(order = order))
+                }
             }
         } else if (search != null) {
             Row(Modifier.fillMaxWidth().padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(search.query, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                sortMenu(catalogOrders, pikaCatalogOrder(search.order)) { order ->
+                    state.submit(search.copy(order = order))
+                }
                 ShelfIconButton(JasmineGlyph.Close, "清除当前搜索", onClick = state::exitSearch)
             }
         } else {
@@ -487,19 +517,9 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 Modifier.fillMaxWidth().height(40.dp).padding(horizontal = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DiscoverFilterMenu(
-                    JasmineGlyph.CalendarTime, "时间范围", periods, browse.period,
-                    expanded = filterMenu == JasmineGlyph.CalendarTime,
-                    onOpen = { filterMenu = JasmineGlyph.CalendarTime },
-                    onDismiss = { filterMenu = null },
-                ) { state.submit(browse.copy(period = it)) }
-                if (browse.period == "a") {
-                    DiscoverFilterMenu(
-                        JasmineGlyph.SortOrder, "排序方式", catalogOrders, browse.order,
-                        expanded = filterMenu == JasmineGlyph.SortOrder,
-                        onOpen = { filterMenu = JasmineGlyph.SortOrder },
-                        onDismiss = { filterMenu = null },
-                    ) { state.submit(browse.copy(order = it)) }
+                sortMenu(catalogOrders, browse.order) { order ->
+                    PikaApplication.saveListPreference("browse_order", order)
+                    state.submit(browse.copy(order = order))
                 }
                 Spacer(Modifier.weight(1f))
                 if (weeklyControls != null) {

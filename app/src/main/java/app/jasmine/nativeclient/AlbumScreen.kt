@@ -35,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +91,7 @@ internal fun AlbumScreen(
     onMove: () -> Unit,
     onSearchTerm: (String, Int) -> Unit,
     onRelated: (Long) -> Unit,
+    onLikeSynced: (Boolean,Long) -> Unit,
 ) {
     var showingRelated by remember(album.id) { mutableStateOf(false) }
     if(showingRelated) PikaDiscover(gateway,{showingRelated=false},related=album.id) {
@@ -193,7 +195,10 @@ internal fun AlbumScreen(
                     }
                 }
                 TextButton(enabled=enabled,onClick={showingRelated=true}) { Text("相关推荐") }
-                PikaShelfActions(album,account)
+                key(account?.uid) {
+                    PikaShelfActions(album,account)
+                    PikaLike(album,gateway,enabled && account!=null,onLikeSynced)
+                }
                 val compactPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
                 Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(

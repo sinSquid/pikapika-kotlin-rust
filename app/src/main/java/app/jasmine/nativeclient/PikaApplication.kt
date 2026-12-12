@@ -13,6 +13,12 @@ class PikaApplication : Application() {
     internal companion object {
         private lateinit var prefs: android.content.SharedPreferences
 
+        fun listPreference(key: String): String? = prefs.getString(key, null)
+
+        fun saveListPreference(key: String, value: String) {
+            prefs.edit().putString(key, value).apply()
+        }
+
         fun quality(): String = prefs.getString("quality", "original") ?: "original"
 
         fun setQuality(value: String) {

@@ -341,6 +341,112 @@ mod tests {
         ));
     }
     #[test]
+    fn list_and_ranking_use_distinct_query_parameters() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let cases = [
+            ("GET /comics?c=TEST&s=ua&page=1 HTTP/1.1", "comics", false),
+            (
+                "POST /comics/advanced-search?page=1 HTTP/1.1",
+                "search",
+                false,
+            ),
+            (
+                "GET /users/favourite?s=dd&page=1 HTTP/1.1",
+                "favorites",
+                true,
+            ),
+            (
+                "GET /users/favourite?s=da&page=1 HTTP/1.1",
+                "favorites",
+                false,
+            ),
+            (
+                "GET /comics/leaderboard?tt=D30&ct=VC HTTP/1.1",
+                "ranking",
+                false,
+            ),
+        ];
+        for (expected, operation, newest) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut rx = BufReader::new(&stream);
+                let mut line = String::new();
+                rx.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), expected);
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(rx.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                if operation == "search" {
+                    let mut body = vec![0; length];
+                    std::io::Read::read_exact(&mut rx, &mut body).unwrap();
+                    let data: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(data["sort"], "da");
+                    assert_eq!(data["keyword"], "test");
+                }
+                let entries = if operation == "ranking" {
+                    json!([])
+                } else {
+                    json!({"docs":[],"page":1,"pages":0,"total":0,"limit":20})
+                };
+                let body = json!({"code":200,"data":{"comics":entries}}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let api = Api {
+                images: client.clone(),
+                client,
+                token: HeaderValue::from_static(""),
+                test_origin: Some(Url::parse(&format!("http://{address}/")).unwrap()),
+            };
+            match operation {
+                "comics" => {
+                    api.comics(Some("TEST"), Sort::Default, 1).unwrap();
+                }
+                "search" => {
+                    api.search("test", &[], Sort::Oldest, 1).unwrap();
+                }
+                "favorites" => {
+                    api.favourites(newest, 1).unwrap();
+                }
+                _ => {
+                    api.extra(Extra::Ranking {
+                        period: "D30".into(),
+                    })
+                    .unwrap();
+                }
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn route_preserves_id_as_one_segment() {
         assert_eq!(
             paged(route(&["comics", "a/b", "eps"]).unwrap(), 2)

@@ -2,12 +2,15 @@ package app.jasmine.nativeclient
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -53,30 +56,47 @@ internal fun PikaDiscover(
             error = e.message.orEmpty().ifBlank { "加载失败" }
         }
     }
-    JasmineDialog(
-        if (related == null) "Pika 发现" else "相关推荐",
-        close,
-        scrollable = true,
-        actions = { dismiss -> TextButton(onClick = dismiss) { Text("关闭") } },
-    ) {
-        if (related == null)
-            Row {
-                listOf("random" to "随机", "collections" to "合集", "games" to "游戏").forEach {
-                    (key, label) ->
-                    TextButton(
-                        onClick = {
-                            section = key
-                            thread = false
-                            reply = null
-                            game = null
-                            page = 1
-                            retry++
+    val discovering = related == null
+    JasmineModal(
+        onDismissRequest = close,
+        layout =
+            ModalLayout(
+                height = if (discovering) ModalSize.Fixed(580.dp) else ModalSize.Content,
+                maxHeight = if (discovering) null else ModalLayout().maxHeight,
+                contentPadding = PaddingValues(20.dp),
+            ),
+        scrollBody = true,
+        contentSpacing = 8.dp,
+        header = {
+            if (discovering) {
+                Row {
+                    listOf("random" to "随机", "collections" to "合集", "games" to "游戏").forEach {
+                        (key, label) ->
+                        TextButton(
+                            onClick = {
+                                section = key
+                                thread = false
+                                reply = null
+                                game = null
+                                page = 1
+                                retry++
+                            }
+                        ) {
+                            Text(label)
                         }
-                    ) {
-                        Text(label)
                     }
                 }
-            }
+            } else JasmineDialogTitle("相关推荐")
+        },
+        footer =
+            if (discovering) null
+            else
+                { dismiss ->
+                    Row(horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = dismiss) { Text("关闭") }
+                    }
+                },
+    ) {
         if (error.isNotEmpty()) TextButton(onClick = { retry++ }) { Text("$error · 重试") }
         if (value == null && error.isEmpty()) Text("正在加载")
         when (val data = value) {

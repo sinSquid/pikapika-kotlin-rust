@@ -38,8 +38,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.semantics.heading
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -55,10 +53,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.ui.graphics.Brush
@@ -71,10 +65,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalView
 import kotlin.math.roundToInt
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -204,10 +196,6 @@ internal fun DiscoverSearch(
     progress: ReadingProgress,
     account: Long?,
     current: CatalogQuery.Search?,
-    directory: CatalogDirectory?,
-    directoryFailed: Boolean,
-    directoryLoading: Boolean,
-    onRetryDirectory: () -> Unit,
     onDismiss: () -> Unit,
     onSearch: (CatalogQuery.Search) -> Unit,
 ) {
@@ -215,12 +203,12 @@ internal fun DiscoverSearch(
         onDismissRequest = onDismiss,
         visible = visible,
         layout = ModalLayout(
-            width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.64f),
+            width = ModalSize.Fraction(0.85f), height = ModalSize.Fixed(360.dp),
             maxWidth = null, maxHeight = null, viewport = ModalViewport.Window, keyboardOverlaysPanel = true,
         ),
-        glass = ModalGlassStyle(fillOpacity = 0.55f),
+        glass = ModalGlassStyle(fillOpacity = 0.75f),
     ) {
-        DiscoverSearchContent(progress, account, current, directory, directoryFailed, directoryLoading, onRetryDirectory, onSearch)
+        DiscoverSearchContent(progress, account, current, onSearch)
     }
 }
 
@@ -229,15 +217,11 @@ private fun DiscoverSearchContent(
     progress: ReadingProgress,
     account: Long?,
     current: CatalogQuery.Search?,
-    directory: CatalogDirectory?,
-    directoryFailed: Boolean,
-    directoryLoading: Boolean,
-    onRetryDirectory: () -> Unit,
     onSearch: (CatalogQuery.Search) -> Unit,
 ) {
     var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
     var field by remember(current) { mutableStateOf(current?.field ?: 0) }
-    var order by remember(current) { mutableStateOf(current?.order ?: "mr") }
+    var order by remember(current) { mutableStateOf(pikaCatalogOrder(current?.order)) }
     var history by remember(account) { mutableStateOf(emptyList<SearchEntry>()) }
     var confirmClear by remember(account) { mutableStateOf(false) }
     var clearing by remember(account) { mutableStateOf(false) }
@@ -307,11 +291,9 @@ private fun DiscoverSearchContent(
         }) {
             val density = LocalDensity.current
             val keyboardOverlap = with(density) { (WindowInsets.ime.getBottom(this) - spaceBelow).coerceAtLeast(0).toDp() }
-            var headingHeight by remember { mutableIntStateOf(0) }
-            val blocksHeight = (maxHeight - with(density) { headingHeight.toDp() } - 16.dp).coerceAtLeast(48.dp)
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp + keyboardOverlap)) {
                 Column(
-                    Modifier.onSizeChanged { headingHeight = it.height }.padding(bottom = 4.dp),
+                    Modifier.padding(bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (history.isNotEmpty() || historyError) {
@@ -324,60 +306,16 @@ private fun DiscoverSearchContent(
                         if (historyError) Text("搜索历史无法读取或清空", color = colors.error)
                         if (history.isNotEmpty()) SearchTermRow {
                             for (entry in history) SearchTerm(entry.query) {
-                                onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order))
+                                onSearch(CatalogQuery.Search(entry.query, entry.field, pikaCatalogOrder(entry.order)))
                             }
                         }
                     }
                     if (history.isNotEmpty() || historyError) HorizontalDivider(color = colors.outlineVariant)
                 }
-                SearchBlocks(directory, directoryFailed, directoryLoading, blocksHeight, onRetryDirectory) { tag ->
-                    onSearch(CatalogQuery.Search(tag, field = 0, order = order))
-                }
             }
         }
     }
 }
-
-@Composable
-private fun SearchBlocks(
-    directory: CatalogDirectory?,
-    failed: Boolean,
-    loading: Boolean,
-    availableHeight: Dp,
-    onRetry: () -> Unit,
-    onTag: (String) -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val groups = directory?.blocks.orEmpty()
-    if (groups.isEmpty()) {
-        Box(Modifier.fillMaxWidth().heightIn(min = availableHeight), contentAlignment = Alignment.Center) {
-            when {
-                failed -> JasmineRetryButton("板块", onRetry = onRetry)
-                loading || directory == null -> SearchTagSkeleton(Modifier.fillMaxWidth().height(availableHeight))
-                else -> Text("暂无板块", color = colors.onSurfaceVariant)
-            }
-        }
-    } else {
-        Column {
-            groups.forEachIndexed { index, (group, tags) ->
-                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp),
-                    color = colors.outlineVariant.copy(alpha = 0.65f))
-                Text(group, Modifier.semantics { heading() }, color = colors.onSurface,
-                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                SearchTermRow(rowGap = 2.dp) {
-                    for (tag in tags) SearchTerm(tag) { onTag(tag) }
-                }
-            }
-            if (failed || loading) {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (failed) JasmineRetryButton("板块", onRetry = onRetry)
-                    else JasmineLoadingLine("正在刷新分类")
-                }
-            }
-        }
-    }
-}
-
 
 @Composable
 private fun SearchTermRow(rowGap: Dp = 8.dp, content: @Composable () -> Unit) {
@@ -391,25 +329,4 @@ private fun SearchTerm(label: String, onClick: () -> Unit) {
     Text(label, Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
         .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)
         .wrapContentHeight(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-}
-
-@Composable
-private fun SearchTagSkeleton(modifier: Modifier) {
-    JasmineLoadingSurface("正在加载搜索分类", modifier) { brush ->
-        val rowHeight = 36.dp.toPx()
-        clipRect {
-            for (row in 0 until 6) {
-                val y = row * rowHeight
-                if (y >= size.height) break
-                var x = 0f
-                val count = if (row % 3 == 0) 1 else 5
-                for (column in 0 until count) {
-                    val width = (if (count == 1) 64 else 20 + (row + column) % 3 * 10).dp.toPx()
-                    if (x + width > size.width) break
-                    drawRoundRect(brush, Offset(x, y + 12.dp.toPx()), Size(width, 9.dp.toPx()), CornerRadius(4.dp.toPx()))
-                    x += width + 16.dp.toPx()
-                }
-            }
-        }
-    }
 }

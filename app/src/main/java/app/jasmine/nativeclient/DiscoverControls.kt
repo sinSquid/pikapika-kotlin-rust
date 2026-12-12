@@ -73,7 +73,8 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
                 val options = gateway.weekly()
                 weeks = weekPairs(options, "categories", "time")
                 topics = weekPairs(options, "type", "title")
-                val firstWeek = weeks.firstOrNull()
+                val savedWeek = PikaApplication.listPreference("ranking_period")
+                val firstWeek = weeks.firstOrNull { it.first == savedWeek } ?: weeks.firstOrNull()
                 val firstTopic = topics.firstOrNull()
                 if (firstWeek != null && firstTopic != null) {
                     week = firstWeek.first
@@ -93,6 +94,7 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
     fun selectWeek(value: String) {
         if (week == value) return
         week = value
+        PikaApplication.saveListPreference("ranking_period", value)
         catalog?.submit(CatalogQuery.Weekly(week, topic))
     }
 
@@ -189,8 +191,8 @@ internal fun DiscoverWeeklyPanel(
             }
         } else {
             Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp)) {
-                DiscoverWeeklySelect("期次", state.weeks, state.week, state::selectWeek)
-                DiscoverWeeklySelect("类型", state.topics, state.topic, state::selectTopic)
+                DiscoverWeeklySelect("周期", state.weeks, state.week, state::selectWeek)
+                if (state.topics.size > 1) DiscoverWeeklySelect("类型", state.topics, state.topic, state::selectTopic)
                 CatalogGrid(
                     state = catalog, gateway = gateway, canOpen = canOpen && state.isOpen,
                     columns = 3, autoLoad = true, horizontalPadding = 0.dp,

@@ -405,7 +405,17 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
     var showingPikaShelf by remember { mutableStateOf(false) }
+    var showSubscriptionUpdates by remember { mutableStateOf(false) }
+    val subscriptionRevision = Subscriptions.revision
+    val unreadChapters = remember(account?.uid, subscriptionRevision) {
+        account?.uid?.let(Subscriptions::total) ?: 0
+    }
+
     var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
+    LaunchedEffect(tab, account?.uid, gateway) {
+        val owner = account?.uid
+        if (tab == MainTab.Library && owner != null) Subscriptions.check(owner, gateway)
+    }
     val checkIn = rememberDailyCheckIn(gateway, account.takeIf { loginStatus == LoginStatus.Authenticated },
         preferences, lifecycle, tab == MainTab.Settings)
     var showFavorites by remember { mutableStateOf(reopenFavorites) }
@@ -445,12 +455,19 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     val recentFavoriteTaps = remember(gateway) { mutableMapOf<Long, Long>() }
     var favoritesNeedRefresh by remember(gateway) { mutableStateOf(false) }
     val catalog = remember(gateway, scope) {
-        CatalogState(gateway, scope, onError = { toast.show(it, ToastTone.Failure) }) { search ->
+        CatalogState(
+            gateway, scope, CatalogQuery.Browse(order = pikaCatalogOrder(PikaApplication.listPreference("browse_order"))),
+            onError = { toast.show(it, ToastTone.Failure) },
+        ) { search ->
             progress.searched(account?.uid, search)
         }
     }
     val favorites = remember(gateway, scope) {
-        CatalogState(gateway, scope, CatalogQuery.Favorites(), onError = { toast.show(it, ToastTone.Failure) }) {}
+        CatalogState(
+            gateway, scope,
+            CatalogQuery.Favorites(order = PikaApplication.listPreference("favorite_order").takeIf { it == "da" } ?: "dd"),
+            onError = { toast.show(it, ToastTone.Failure) },
+        ) {}
     }
     LaunchedEffect(favorites) {
         if (showFavorites) {
@@ -785,8 +802,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }
                         Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = jasmineGutter - 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            JasmineTab("离线书架", !showFavorites, onClick = { showFavorites = false })
-                            JasmineTab("收藏", showFavorites, onClick = {
+                            JasmineTab("离线书架", !showFavorites && !showSubscriptionUpdates, onClick = { showSubscriptionUpdates=false; showFavorites = false })
+                            JasmineTab("收藏", showFavorites && !showSubscriptionUpdates, onClick = {
+                                showSubscriptionUpdates=false
                                 if (account == null) onAccount()
                                 else if (loginStatus == LoginStatus.Expired) onReauthenticateFavorites()
                                 else if (loginStatus != LoginStatus.Checking) {
@@ -801,9 +819,16 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }
                             }
                         }
-                        if(account!=null) TextButton(onClick={showingPikaShelf=true}) { Text("标签与订阅") }
+                        if(account!=null) Row(Modifier.padding(horizontal=jasmineGutter)) {
+                            TextButton(onClick={showSubscriptionUpdates=!showSubscriptionUpdates}) {
+                                Text("订阅更新" + if(unreadChapters>0) "（$unreadChapters）" else "")
+                            }
+                            TextButton(onClick={showingPikaShelf=true}) { Text("收藏标签") }
+                        }
                         HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
-                        if (showFavorites) {
+                        if (showSubscriptionUpdates && account!=null) {
+                            key(account.uid) { SubscriptionUpdates(account.uid,gateway) { id -> openWork(id) } }
+                        } else if (showFavorites) {
                             CatalogScreen(favorites, gateway, canOpen = !busy, bottomPadding = navigationHeight,
                                 openingAlbum = openingFavorite, onOpen = { id, beforeOpen ->
                                     if (!busy) {
@@ -830,7 +855,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     overview && tab == MainTab.History -> {
                         historyUiState.SaveableStateProvider(account?.uid ?: 0L) {
                             HistoryScreen(gateway, progress, account?.uid, historySnapshot, onAlbum = { openWork(it) }, onSearch = { entry ->
-                                catalog.submit(CatalogQuery.Search(entry.query, entry.field, entry.order))
+                                catalog.submit(CatalogQuery.Search(entry.query, entry.field, pikaCatalogOrder(entry.order)))
                                 tab = MainTab.Discover
                             }, onResume = ::resume, bottomPadding = navigationHeight,
                                 toast = toast, onCleared = { batch ->
@@ -856,7 +881,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             submitDownload { downloads.enqueue(account?.uid, selectedAlbum, chapters) }
                         }, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
                             load { moveFolders = selectedAlbum.id to gateway.catalog(CatalogQuery.Favorites(), 1).folders }
-                        }, onRelated = { id -> openWork(id) }, onSearchTerm = { term, field ->
+                        }, onRelated = { id -> openWork(id) }, onLikeSynced = { liked, count ->
+                            if(album?.id==selectedAlbum.id) album=album?.copy(liked=liked,likesCount=count)
+                        }, onSearchTerm = { term, field ->
                             albumUiState.removeState(selectedAlbum.id)
                             album = null
                             tab = MainTab.Discover
@@ -957,8 +984,18 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
         readerEntry?.let { entry ->
             DisposableEffect(entry) { onDispose { entry.pages.release() } }
-            LaunchedEffect(entry) {
+            LaunchedEffect(entry, account?.uid) {
                 entry.firstFrame.await()
+                account?.uid?.let { owner ->
+                    when(val source=entry.source) {
+                        is ReadingSource.Online -> source.album.chapters.firstOrNull { it.id==source.chapterId }
+                            ?.let { Subscriptions.acknowledge(owner,source.album.id,it.remoteId) }
+                        is ReadingSource.Offline -> {
+                            val manifest=withContext(Dispatchers.IO) { offlineStore.manifest(source.entry.key) }
+                            Subscriptions.acknowledge(owner,source.entry.key.album,manifest?.payload?.optString("remote_id").orEmpty())
+                        }
+                    }
+                }
                 withFrameNanos { }
                 entry.firstImage = null
             }
@@ -1035,8 +1072,6 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     }
 
     DiscoverSearch(searchOpen, progress, account?.uid, catalog.query as? CatalogQuery.Search,
-        directory = catalog.directory, directoryFailed = catalog.directoryFailed, directoryLoading = catalog.directoryLoading,
-        onRetryDirectory = catalog::refreshDirectory,
         onDismiss = { searchOpen = false }, onSearch = {
             catalog.submit(it)
             searchOpen = false
