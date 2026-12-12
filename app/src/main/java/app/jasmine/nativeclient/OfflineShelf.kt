@@ -18,10 +18,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,7 +55,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.Role
@@ -58,6 +74,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -220,8 +238,9 @@ internal fun OfflineShelf(
         )
     }
 
+    var selectMenuBounds by remember { mutableStateOf<Rect?>(null) }
     if (showQueue) DownloadQueue(entries, { showQueue=false }, pause, resume, cancel)
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().shelfSelectBackdrop { selectMenuBounds }) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = jasmineGutter),
             horizontalArrangement = Arrangement.End,
@@ -231,15 +250,30 @@ internal fun OfflineShelf(
             IconButton(onClick={showQueue=true},modifier=Modifier.semantics{contentDescription="下载队列"}) {JasmineIcon(JasmineGlyph.Download)}
         }
         if (showSearch) OfflineShelfSearch(query, { query = it })
-        Row(Modifier.fillMaxWidth().padding(horizontal = jasmineGutter), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = jasmineGutter + 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Box(Modifier.weight(1f)) {
-                ShelfSelect("下载状态", JasmineGlyph.Download, downloadFilters, filter) { if (it != filter) { filter = it; listState.requestScrollToItem(0) } }
+                ShelfSelect(
+                    "下载状态", JasmineGlyph.Download, downloadFilters, filter,
+                    glassAccent = iconColors.favorite,
+                    onMenuBounds = { selectMenuBounds = it },
+                ) { if (it != filter) { filter = it; listState.requestScrollToItem(0) } }
             }
             Box(Modifier.weight(1f)) {
-                ShelfSelect("阅读状态", JasmineGlyph.ReadOffline, readingFilters, readFilter) { if (it != readFilter) { readFilter = it; listState.requestScrollToItem(0) } }
+                ShelfSelect(
+                    "阅读状态", JasmineGlyph.ReadOffline, readingFilters, readFilter,
+                    glassAccent = iconColors.moveFavorite,
+                    onMenuBounds = { selectMenuBounds = it },
+                ) { if (it != readFilter) { readFilter = it; listState.requestScrollToItem(0) } }
             }
             Box(Modifier.weight(1f)) {
-                ShelfSelect("排序", JasmineGlyph.SortOrder, shelfSorts, sorting) { if (it != sorting) { sorting = it; listState.requestScrollToItem(0) } }
+                ShelfSelect(
+                    "排序", JasmineGlyph.SortOrder, shelfSorts, sorting,
+                    glassAccent = iconColors.download,
+                    onMenuBounds = { selectMenuBounds = it },
+                ) { if (it != sorting) { sorting = it; listState.requestScrollToItem(0) } }
             }
         }
     if (entries.isEmpty()) {
@@ -360,23 +394,98 @@ internal fun OfflineShelf(
 
 
 @Composable
-internal fun ShelfSelect(label: String, icon: JasmineGlyph, options: List<String>, selected: String, enabled: Boolean = true, compact: Boolean = false, choose: (String) -> Unit) {
+internal fun ShelfSelect(
+    label: String,
+    icon: JasmineGlyph,
+    options: List<String>,
+    selected: String,
+    enabled: Boolean = true,
+    compact: Boolean = false,
+    glassAccent: Color? = null,
+    onMenuBounds: ((Rect?) -> Unit)? = null,
+    choose: (String) -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val tint = if (selected == options.first()) colors.onSurfaceVariant else colors.primary
-    JasmineSelect(options.map { it to it }, selected, enabled = enabled, expanded = expanded, onExpandedChange = { expanded = it },
+    val glass = glassAccent?.let { joinedSelectBrush(it) }
+    JasmineSelect(
+        options.map { it to it }, selected,
+        enabled = enabled,
+        expanded = expanded,
+        onExpandedChange = {
+            expanded = it
+            if (!it) onMenuBounds?.invoke(null)
+        },
+        joinedBrush = glass,
+        onMenuBounds = onMenuBounds?.takeIf { canBlurBackdrop && expanded },
         anchor = { current, enabled, open ->
-            Row((if (compact) Modifier else Modifier.fillMaxWidth()).heightIn(min = 48.dp)
-                .clickable(interactionSource = null, indication = null, enabled = enabled, role = Role.Button, onClick = open)
-                .semantics { contentDescription = "$label，$current"; stateDescription = if (expanded) "已展开" else "已收起" }
-                .padding(horizontal = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                JasmineIcon(icon, Modifier.size(16.dp), color = tint)
-                Text(current, if (compact) Modifier else Modifier.weight(1f), color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium)
-                SettingsExpandArrow(expanded)
+            val width = if (compact) Modifier else Modifier.fillMaxWidth()
+            Box(
+                width.heightIn(min = 48.dp)
+                    .clickable(interactionSource = null, indication = null, enabled = enabled, role = Role.Button, onClick = open)
+                    .semantics { contentDescription = "$label，$current"; stateDescription = if (expanded) "已展开" else "已收起" },
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                val surface = if (glass == null) width else {
+                    val bottomRadius = if (expanded) 0.dp else joinedSelectRadius
+                    width.background(glass, RoundedCornerShape(joinedSelectRadius, joinedSelectRadius, bottomRadius, bottomRadius))
+                }
+                Row(
+                    surface.heightIn(min = if (glass == null) 48.dp else 36.dp)
+                        .padding(horizontal = if (glass == null) 2.dp else 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    JasmineIcon(icon, Modifier.size(16.dp), color = tint)
+                    Text(current, if (compact) Modifier else Modifier.weight(1f), color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelMedium)
+                    SettingsExpandArrow(expanded)
+                }
             }
-        }, onSelect = choose)
+        },
+        onSelect = choose,
+    )
+}
+
+@Composable
+private fun Modifier.shelfSelectBackdrop(menuBounds: () -> Rect?): Modifier {
+    if (!canBlurBackdrop) return this
+    val content = rememberGraphicsLayer()
+    val backdrop = rememberGraphicsLayer()
+    val background = MaterialTheme.colorScheme.background
+    var origin by remember { mutableStateOf(Offset.Unspecified) }
+    return onGloballyPositioned { origin = it.positionOnScreen() }.drawWithCache {
+        val bounds = menuBounds()?.takeIf { origin != Offset.Unspecified && origin.isValid() }?.translate(-origin)
+        val clipped = bounds?.intersect(Rect(Offset.Zero, size))
+        if (bounds == null || clipped == null || clipped.isEmpty) {
+            onDrawWithContent { drawContent() }
+        } else {
+            val blur = 8.dp.toPx()
+            val sample = clipped.inflate(blur * 3).intersect(Rect(Offset.Zero, size))
+            val left = floor(sample.left)
+            val top = floor(sample.top)
+            val sampleSize = IntSize(ceil(sample.right - left).toInt(), ceil(sample.bottom - top).toInt())
+            val radius = CornerRadius(joinedSelectRadius.toPx())
+            val clip = Path().apply {
+                addRoundRect(RoundRect(bounds, bottomLeft = radius, bottomRight = radius))
+            }
+            backdrop.renderEffect = BlurEffect(blur, blur, TileMode.Clamp)
+            onDrawWithContent {
+                content.record {
+                    drawRect(background)
+                    this@onDrawWithContent.drawContent()
+                }
+                drawLayer(content)
+                backdrop.record(size = sampleSize) {
+                    translate(-left, -top) { drawLayer(content) }
+                }
+                clipPath(clip) {
+                    translate(left, top) { drawLayer(backdrop) }
+                }
+            }
+        }
+    }
 }
 
 

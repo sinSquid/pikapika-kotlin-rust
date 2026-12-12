@@ -30,15 +30,40 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 
 private val selectOptionHeight = 48.dp
+internal val joinedSelectRadius = 10.dp
+
+@Composable
+internal fun joinedSelectBrush(accent: Color): Brush {
+    val surface = MaterialTheme.colorScheme.surface
+    val dark = surface.luminance() < 0.5f
+    val tint = if (dark) 0.24f else 0.16f
+    val opacity = if (canBlurBackdrop) 0.84f else 0.97f
+    return Brush.horizontalGradient(
+        listOf(
+            lerp(lerp(surface, Color.White, if (dark) 0.05f else 0.15f), accent, tint * 0.62f).copy(alpha = opacity),
+            lerp(surface, accent, tint + 0.09f).copy(alpha = opacity),
+        ),
+    )
+}
 
 internal enum class JasmineSelectSpacing(val gap: Dp) {
     Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
@@ -55,14 +80,24 @@ internal fun <T> JasmineSelect(
     onExpandedChange: (Boolean) -> Unit = {},
     anchor: (@Composable (label: String, enabled: Boolean, onOpen: () -> Unit) -> Unit)? = null,
     spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal,
+    joinedBrush: Brush? = null,
+    onMenuBounds: ((Rect) -> Unit)? = null,
     onSelect: (T) -> Unit,
 ) {
     var localExpanded by remember { mutableStateOf(false) }
     val canOpen = enabled && options.isNotEmpty()
     val label = options.firstOrNull { it.first == selected }?.second ?: options.firstOrNull()?.second ?: "—"
     val colors = MaterialTheme.colorScheme
-    val selectMenuHeight = selectOptionHeight * 6 + spacing.gap * 5 + 16.dp
-    val shape = RoundedCornerShape(14.dp)
+    val joined = joinedBrush != null
+    val optionHeight = if (joined) 40.dp else selectOptionHeight
+    val optionGap = if (joined) 0.dp else spacing.gap
+    val selectMenuHeight = if (joined) optionHeight * 7 + 8.dp
+        else optionHeight * 6 + optionGap * 5 + 16.dp
+    val shape = if (joinedBrush == null) RoundedCornerShape(14.dp)
+        else RoundedCornerShape(bottomStart = joinedSelectRadius, bottomEnd = joinedSelectRadius)
+    var anchorWidth by remember { mutableStateOf(0) }
+    val menuWidth = if (joinedBrush == null) width else with(LocalDensity.current) { anchorWidth.toDp() }
+    val anchorModifier = if (joinedBrush == null) Modifier else Modifier.onSizeChanged { anchorWidth = it.width }
     val fill = Brush.linearGradient(
         listOf(lerp(colors.surface, colors.primary, 0.08f).copy(alpha = 0.92f),
             colors.surfaceContainerHigh.copy(alpha = 0.92f)),
@@ -76,7 +111,7 @@ internal fun <T> JasmineSelect(
         if (!canOpen && (expanded ?: localExpanded)) setExpanded(false)
     }
 
-    Box {
+    Box(anchorModifier) {
         val open = { setExpanded(true) }
         if (anchor != null) {
             anchor(label, canOpen, open)
@@ -98,29 +133,41 @@ internal fun <T> JasmineSelect(
                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        val measureMenu = if (onMenuBounds == null) Modifier else Modifier.onGloballyPositioned {
+            val origin = it.positionOnScreen()
+            if (origin != Offset.Unspecified && origin.isValid()) onMenuBounds(Rect(origin, Size(it.size.width.toFloat(), it.size.height.toFloat())))
+        }
+        val menuModifier = Modifier.width(menuWidth).heightIn(max = selectMenuHeight).then(measureMenu)
+            .background(joinedBrush ?: fill, shape).selectableGroup()
+        // Material adds 8 dp at each end of its scroll column. Leave 4 dp for the joined menu.
+        val fittedMenu = if (!joined) menuModifier else menuModifier.layout { measurable, constraints ->
+            val trim = 4.dp.roundToPx()
+            val menu = measurable.measure(constraints.offset(vertical = trim * 2))
+            layout(menu.width, menu.height - trim * 2) { menu.placeRelative(0, -trim) }
+        }
         DropdownMenu(
             expanded = canOpen && (expanded ?: localExpanded),
             onDismissRequest = { setExpanded(false) },
             // The Material menu owns scrolling, including when the keyboard reduces the viewport.
-            modifier = Modifier.width(width).heightIn(max = selectMenuHeight).background(fill, shape).selectableGroup(),
+            modifier = fittedMenu,
             shape = shape,
             containerColor = Color.Transparent,
             tonalElevation = 0.dp,
             shadowElevation = 0.dp,
-            border = BorderStroke(1.dp, colors.outlineVariant),
+            border = if (joinedBrush == null) BorderStroke(1.dp, colors.outlineVariant) else null,
         ) {
             options.forEachIndexed { index, (value, title) ->
-                if (index > 0) Spacer(Modifier.height(spacing.gap))
+                if (index > 0 && optionGap > 0.dp) Spacer(Modifier.height(optionGap))
                 val active = value == selected
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 6.dp).heightIn(min = selectOptionHeight)
+                    Modifier.fillMaxWidth().padding(horizontal = 6.dp).heightIn(min = optionHeight)
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (active) colors.primaryContainer.copy(alpha = 0.70f) else Color.Transparent)
                         .selectable(active, role = Role.RadioButton) {
                             setExpanded(false)
                             onSelect(value)
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = if (joinedBrush == null) 12.dp else 8.dp, vertical = if (joinedBrush == null) 8.dp else 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
