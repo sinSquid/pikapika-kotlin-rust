@@ -102,9 +102,8 @@ internal fun OfflineShelf(
     resume: suspend (List<DownloadKey>) -> Unit, cancel: suspend (List<DownloadKey>) -> Unit,
 ) {
     val entries by produceState(emptyList<DownloadEntry>(), store, account) {
-        OfflineStore.changes.collect { value = withContext(Dispatchers.IO) { store.list(account) } }
+        store.observe(account).collect { value = it }
     }
-    // TODO: Restore the shelf import and export entries when file transfers are requested again.
     var query by rememberSaveable(account) { mutableStateOf("") }
     var filter by rememberSaveable(account) { mutableStateOf("全部") }
     var readFilter by rememberSaveable(account) { mutableStateOf("全部") }

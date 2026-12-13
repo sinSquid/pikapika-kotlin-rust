@@ -71,6 +71,12 @@ internal fun normalizedTimestamp(value: Any?): Long? {
 internal val detailCoverSize = IntSize(600, 800)
 internal class CoverSnapshot(val owner: Any, val images: MutableMap<Long, Bitmap>)
 
+internal fun File.isWithin(root: File): Boolean {
+    val base = root.canonicalPath
+    val candidate = canonicalPath
+    return candidate == base || candidate.startsWith(base.trimEnd(File.separatorChar) + File.separator)
+}
+
 internal class ReaderCache(private val directory: File) {
     private data class CoverKey(val account: Long?, val id: Long, val size: IntSize)
 
@@ -117,13 +123,19 @@ internal class ReaderCache(private val directory: File) {
     fun keepPages(owner: Any, keys: Set<Any>) { bitmaps.keep(owner, keys) }
 
     private val protected = java.util.IdentityHashMap<Any, File>()
-    fun protect(owner: Any, path: File) = access.write { protected[owner] = path.canonicalFile; Unit }
-    fun unprotect(owner: Any) = access.write { protected.remove(owner); Unit }
-    suspend fun hasActiveChapter(): Boolean = withContext(Dispatchers.IO) { access.read { protected.isNotEmpty() } }
+    fun protect(owner: Any, path: File) {
+        val canonical = path.canonicalFile
+        access.write { synchronized(protected) { protected[owner] = canonical } }
+    }
+    fun unprotect(owner: Any) { synchronized(protected) { protected.remove(owner) } }
+    suspend fun hasActiveChapter(): Boolean = synchronized(protected) { protected.isNotEmpty() }
     data class Cleanup(val bytes: Long, val failed: Int, val skipped: Boolean)
-    private fun isProtected(file: File) = protected.values.any { file.canonicalPath.startsWith(it.path.trimEnd(File.separatorChar) + File.separator) }
+    private fun protectedPaths() = synchronized(protected) { protected.values.toList() }
     suspend fun reclaimableBytes(): Long = withContext(Dispatchers.IO) {
-        access.read { directory.walkTopDown().filter { it.isFile && !isProtected(it) }.sumOf { it.length() } }
+        access.read {
+            val paths = protectedPaths()
+            directory.walkTopDown().filter { file -> file.isFile && paths.none { file.isWithin(it) } }.sumOf { it.length() }
+        }
     }
     suspend fun cleanup(): Cleanup = withContext(Dispatchers.IO) {
         access.write {
@@ -132,8 +144,9 @@ internal class ReaderCache(private val directory: File) {
             var bytes = 0L
             var failed = 0
             var skipped = false
+            val paths = protectedPaths()
             for (file in directory.walkTopDown().filter { it.isFile }) {
-                if (isProtected(file)) { skipped = true; continue }
+                if (paths.any { file.isWithin(it) }) { skipped = true; continue }
                 val length = file.length()
                 if (file.delete()) bytes += length else failed++
             }
@@ -385,7 +398,7 @@ internal class ReaderGateway(
             val data = invoke(request.put("cache", directory.absolutePath))
             val file = File(data.getString("path"))
             decodeArtwork(file.absolutePath, maxWidth, maxHeight)?.let { return it }
-            check(file.canonicalPath.startsWith(directory.canonicalPath.trimEnd(File.separatorChar) + File.separator))
+            check(file.isWithin(directory))
             if (file.exists()) check(file.delete())
             if (attempt == 1) throw IOException("invalid image")
         }
@@ -408,22 +421,24 @@ internal class ReaderGateway(
     fun onlinePages(chapter: Chapter, refreshIndex: Int? = null): ChapterPageCache {
         val guard = Any()
         val root = cache.read(session?.uid) { it }
-        cache.protect(guard, root.resolve(chapter.payload.getLong("album_id").toString() + "/" + chapter.payload.getLong("chapter_id")))
+        val manifest = chapter.payload
+        val chapterPath = "pica/${manifest.getLong("album_id")}/${manifest.getLong("chapter_id")}"
+        val quality = manifest.optString("quality", "original")
+        cache.protect(guard, root.resolve(chapterPath))
         val fresh = root.resolve(".refreshes/" + java.util.UUID.randomUUID())
         if (refreshIndex != null) cache.protect(fresh, fresh)
         return ChapterPageCache(cache,
         onRelease = { cache.unprotect(guard); if (refreshIndex != null) cache.unprotect(fresh) },
         locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, if (index == refreshIndex) fresh else directory) } },
         localPreview = { index ->
-            val data = chapter.payload
-            val name = data.getJSONArray("pages").getString(index)
-            cache.read(session?.uid) { root ->
-                root.resolve("${data.getLong("album_id")}/${data.getLong("chapter_id")}/${data.getLong("scramble_id")}-$name.png").takeIf { it.isFile }
+            cache.read(session?.uid) { directory ->
+                val base = if (index == refreshIndex) fresh else directory
+                base.resolve("$chapterPath/$quality/$index.img").takeIf { it.isFile }
             }
         },
         decode = { location, width -> cache.read(session?.uid) { decodePage(location, width) } },
         invalidate = { location -> cache.read(session?.uid) { root ->
-            check(location.file.canonicalPath.startsWith(root.canonicalPath.trimEnd(File.separatorChar) + File.separator))
+            check(location.file.isWithin(root))
             if (location.file.exists()) check(location.file.delete())
         } },
         )
@@ -436,7 +451,13 @@ internal class ReaderGateway(
     }
 
     private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false): PageLocation {
-        val data = invoke(JSONObject().put("method", "page").put("chapter", chapter.payload)
+        val manifest = chapter.payload
+        val target = JSONObject()
+            .put("album_id", manifest.getLong("album_id"))
+            .put("chapter_id", manifest.getLong("chapter_id"))
+            .put("quality", manifest.optString("quality", "original"))
+            .put("media", manifest.getJSONArray("pages").getJSONObject(index))
+        val data = invoke(JSONObject().put("method", "page").put("target", target)
             .put("index", index).put("cache", directory.absolutePath).put("offline", offline))
         return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"))
     }
@@ -618,7 +639,14 @@ internal class ReaderGateway(
             "page", "cover", "avatar" -> request.optString("images").ifEmpty { NetworkRoute.Images.defaultOrigin }
             else -> apiOrigin
         }
-        if (origin != null && (browseCooldowns[origin] ?: 0) > SystemClock.elapsedRealtime()) throw ApiFailure("http", 429)
+        if (origin != null) {
+            val remaining = (browseCooldowns[origin] ?: 0L) - SystemClock.elapsedRealtime()
+            if (remaining > 0) {
+                if (request.getString("method") in setOf("page", "cover", "avatar")) {
+                    request.put("cache_only_retry_after", ((remaining - 1) / 1_000 + 1).toString())
+                } else throw ApiFailure("http", 429)
+            }
+        }
         if (snapshot != null) request.put("session", snapshot.payload)
         request.put("pica_index", PikaApplication.idFile.absolutePath)
         if (request.optString("method") == "chapter") request.put("quality", PikaApplication.quality())
@@ -631,7 +659,7 @@ internal class ReaderGateway(
             if (error == "website_verification_required") throw WebsiteVerificationRequired()
             if (error == "favorite_login_required") throw FavoriteLoginRequired()
             parsed.optJSONObject("api_failure")?.let { failure ->
-                if (origin != null && failure.optLong("code") == 429L) coolDown(origin, failure.optString("retry_after"))
+                if (origin != null && !request.has("cache_only_retry_after") && failure.optLong("code") == 429L) coolDown(origin, failure.optString("retry_after"))
                 throw ApiFailure(
                     failure.getString("kind"),
                     if (failure.isNull("code")) null else failure.getLong("code"),

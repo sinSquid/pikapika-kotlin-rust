@@ -240,6 +240,16 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         positions(account, albumId = albumId).firstOrNull()
     }
 
+    suspend fun forChapter(account: Long, album: Long, chapter: Long): Int? = withContext(Dispatchers.IO) {
+        val args = arrayOf(account.toString(), album.toString(), chapter.toString())
+        readableDatabase.rawQuery(
+            """SELECT page FROM chapter_progress WHERE account=? AND album=? AND chapter=?
+                UNION ALL
+                SELECT page FROM reading_progress WHERE account_id=? AND album_id=? AND chapter_id=?
+                LIMIT 1""", args + args,
+        ).use { if (it.moveToFirst()) it.getInt(0) else null }
+    }
+
     private fun positions(account: Long?, limit: String? = null, albumId: Long? = null): List<ReadingPosition> =
         readableDatabase.query(
             "reading_progress", arrayOf("album_id", "album_title", "chapter_id", "page"),

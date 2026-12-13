@@ -737,18 +737,21 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     suspend fun prepareEntry(source: ReadingSource, page: Int, width: Int, openedAt: Long, refresh: Boolean = false): ReadingEntry {
         val index = page.coerceIn(0, source.pageCount - 1)
-        val pages = when (source) {
-            is ReadingSource.Online -> gateway.onlinePages(source.chapter, index.takeIf { refresh })
-            is ReadingSource.Offline -> gateway.offlinePages(source.chapter)
-        }
+        var openedPages: ChapterPageCache? = null
         try {
+            val pages = withContext(Dispatchers.IO) {
+                when (source) {
+                    is ReadingSource.Online -> gateway.onlinePages(source.chapter, index.takeIf { refresh })
+                    is ReadingSource.Offline -> gateway.offlinePages(source.chapter)
+                }.also { openedPages = it }
+            }
             val image = try { pages.page(index, width) }
             catch (canceled: CancellationException) { throw canceled }
             catch (error: Exception) { throw EntryImageFailure(error) }
             coroutineContext.ensureActive()
             return ReadingEntry(source, index, openedAt, pages, image)
         } catch (error: Throwable) {
-            pages.release()
+            openedPages?.release()
             throw error
         }
     }
@@ -876,8 +879,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         scope.launch {
             try {
                 enterReader {
-                    val saved = progress.recent(account?.uid)
-                    val page = saved?.takeIf { it.albumId == entry.key.album && it.chapterId == entry.key.chapter }?.page ?: 0
+                    val key = entry.key
+                    val page = progress.forChapter(key.account, key.album, key.chapter) ?: 0
                     ReadingSource.Offline(entry, withContext(Dispatchers.IO) { offlineStore.open(entry) }) to page
                 }
             } catch (canceled: CancellationException) {
@@ -1229,7 +1232,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }
                             }
                             val chapters = remember(siblings) { siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) } }
-                            ChapterPages(local, local.title,
+                            ChapterPages(entry, local.title,
                                 progress = progress, accountId = account?.uid, albumId = download.key.album,
                                 onBookmark = { mark, width ->
                                     withReaderWait {
@@ -1263,7 +1266,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }
                         is ReadingSource.Online -> {
                             val (work, currentChapterId, chapter) = source
-                            ChapterPages(chapter, chapter.title,
+                            ChapterPages(entry, chapter.title,
                                 progress = progress, accountId = account?.uid, albumId = work.id,
                                 onBookmark = { mark, width ->
                                     withReaderWait {
@@ -1334,7 +1337,7 @@ private const val readerEntryLoadingFadeMillis = 120
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChapterPages(source: Any, title: String,
+private fun ChapterPages(source: ReadingEntry, title: String,
     progress: ReadingProgress, accountId: Long?, albumId: Long,
     onBookmark: suspend (PageBookmark,Int)->Unit, pageCount: Int, openedAt: Long, startPage: Int,
     display: DisplaySettings, onBack: () -> Unit, onSettings: () -> Unit,
@@ -1711,8 +1714,12 @@ private fun ChapterPages(source: Any, title: String,
                     Spacer(Modifier.weight(1f))
                     val marked = bookmarks.any { it.chapter==currentChapterId && it.page==visiblePage }
                     IconButton(enabled=!bookmarkBusy,onClick={
-                        val mark=PageBookmark(currentChapterId,visiblePage,title,previewPath=pagesCache.localFile(visiblePage)?.absolutePath)
-                        bookmarkAction {progress.bookmark(accountId,albumId,mark,!marked)}
+                        val page = visiblePage
+                        bookmarkAction {
+                            val mark = PageBookmark(currentChapterId, page, title,
+                                previewPath = pagesCache.localFile(page)?.absolutePath)
+                            progress.bookmark(accountId, albumId, mark, !marked)
+                        }
                     },modifier=Modifier.semantics{contentDescription=if(marked) "移除当前页书签" else "添加当前页书签"}) {
                         JasmineIcon(if (marked) JasmineGlyph.BookmarkFilled else JasmineGlyph.Bookmark,
                             color = if (marked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)

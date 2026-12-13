@@ -253,19 +253,17 @@ impl Api {
     }
 
     pub fn image(&self, media: &Media) -> Result<Vec<u8>> {
+        Ok(self.image_response(media)?.error_for_status()?.bytes()?.to_vec())
+    }
+
+    pub fn image_response(&self, media: &Media) -> Result<reqwest::blocking::Response> {
         let url = Url::parse(&format!(
             "{}/static/{}",
             media.file_server.trim_end_matches('/'),
             media.path.trim_start_matches('/')
         ))
         .map_err(|_| Error::Invalid("image URL"))?;
-        Ok(self
-            .images
-            .get(url)
-            .send()?
-            .error_for_status()?
-            .bytes()?
-            .to_vec())
+        Ok(self.images.get(url).send()?)
     }
 }
 fn route(segments: &[&str]) -> Result<Url> {

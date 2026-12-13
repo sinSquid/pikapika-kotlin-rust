@@ -23,7 +23,7 @@ internal class FavoriteDirectory {
     var revision = 0L
         private set
     private var fresh = false
-    private var pending: Deferred<Unit>? = null
+    private var pending: Pair<Long, Deferred<Unit>>? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // Main dispatcher owns the state and rejects results superseded by a mutation.
@@ -46,27 +46,38 @@ internal class FavoriteDirectory {
     }
 
     suspend fun load(fetch: suspend () -> List<Pair<Long, String>>) = withContext(Dispatchers.Main.immediate) {
-        if (fresh) return@withContext
-        val running = pending
-        if (running != null) {
-            running.await()
-            return@withContext
-        }
-        val expected = revision
-        loading = true
-        failed = false
-        val flight = scope.async(start = CoroutineStart.LAZY) {
-            try { accept(fetch(), expected) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (revision == expected) failed = true
+        while (!fresh) {
+            val expected = revision
+            val running = pending?.takeIf { it.first == expected }?.second
+            val flight = running ?: scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    accept(fetch(), expected)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (revision == expected) failed = true
+                    throw e
+                }
+            }.also { request ->
+                loading = true
+                failed = false
+                pending = expected to request
+                request.invokeOnCompletion {
+                    if (pending?.second === request) {
+                        pending = null
+                        loading = false
+                    }
+                }
+                request.start()
+            }
+            try {
+                flight.await()
+            } catch (e: CancellationException) {
                 throw e
-            } finally { loading = false }
+            } catch (e: Exception) {
+                if (revision == expected) throw e
+            }
         }
-        pending = flight
-        flight.invokeOnCompletion { if (pending === flight) pending = null }
-        flight.start()
-        flight.await()
     }
 }
 

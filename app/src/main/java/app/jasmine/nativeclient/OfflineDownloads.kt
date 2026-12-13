@@ -14,6 +14,12 @@ import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
@@ -104,6 +110,10 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         changed()
     }
 
+    @OptIn(FlowPreview::class)
+    fun observe(account: Long) = merge(changes, pageChanges.drop(1).sample(250L))
+        .conflate().map { withContext(Dispatchers.IO) { list(account) } }
+
     fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
         """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
             CASE WHEN d.total > 0 THEN (
@@ -127,6 +137,10 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     ).use { cursor ->
         buildList { while (cursor.moveToNext()) add(DownloadKey(account, album, cursor.getLong(0))) }
     }
+
+    fun currentState(key: DownloadKey): String? = readableDatabase.query(
+        "downloads", arrayOf("state"), match, key.arguments(), null, null, null,
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     fun isPending(key: DownloadKey): Boolean = readableDatabase.query(
         "downloads", arrayOf("state"), "$match AND state IN ('queued','running')",
@@ -169,7 +183,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
             put("width", location.width)
             put("height", location.height)
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
-        changed()
+        pageChanges.update { it + 1 }
     }
 
     fun pages(key: DownloadKey): Map<Int, PageLocation> = readableDatabase.query(
@@ -194,12 +208,12 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
 
     fun delete(key: DownloadKey, root: File) {
         val album = root.resolve(key.account.toString()).resolve(key.album.toString()).canonicalFile
-        check(album.path.startsWith(root.canonicalFile.path.trimEnd(File.separatorChar) + File.separator))
+        check(album != root.canonicalFile && album.isWithin(root))
         val chapter = album.resolve(key.chapter.toString())
         if (chapter.exists()) check(chapter.deleteRecursively())
         for (location in pages(key).values) {
             val file = location.file.canonicalFile
-            if (file.path.startsWith(album.path + File.separator) && file.isFile) check(file.delete())
+            if (file.isWithin(album) && file.isFile) check(file.delete())
         }
         if (album.list()?.isEmpty() == true) album.delete()
 
@@ -231,6 +245,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     companion object {
         private const val match = "account=? AND album=? AND chapter=?"
         val changes = MutableStateFlow(0L)
+        private val pageChanges = MutableStateFlow(0L)
         private fun changed() { changes.update { it + 1 } }
     }
 }
@@ -265,8 +280,8 @@ internal class OfflineDownloads(
             // Cancel first, then wait for the in-flight page writer before persisting pause.
             workManager.cancelUniqueWork(key.workName).result.get()
             chapterLock(key).withLock {
-                val entry = store.list(key.account).firstOrNull { it.key == key }
-                if (entry != null && entry.state != "ready") store.state(key, "paused")
+                val state = store.currentState(key)
+                if (state != null && state != "ready") store.state(key, "paused")
             }
         }
     }
@@ -279,8 +294,8 @@ internal class OfflineDownloads(
         for (key in keys) {
             workManager.cancelUniqueWork(key.workName).result.get()
             chapterLock(key).withLock {
-                val entry = store.list(key.account).firstOrNull { it.key == key }
-                if (entry != null && entry.state != "ready") store.delete(key, offlineRoot)
+                val state = store.currentState(key)
+                if (state != null && state != "ready") store.delete(key, offlineRoot)
             }
         }
     }

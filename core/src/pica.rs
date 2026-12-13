@@ -2,10 +2,13 @@
 use pikapika_core::{Api, Comic, Error, Extra, FavouriteAction, Media, Quality, Sort};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io, path::Path, sync::Mutex};
+use std::io::Read;
 
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error("图片请求过于频繁")]
+    RateLimited(Option<String>),
     #[error(transparent)]
     Api(#[from] Error),
     #[error(transparent)]
@@ -94,18 +97,48 @@ fn item(request: &Value, key: &str) -> Result<u64> {
         .as_u64()
         .ok_or(Failure::Input("无效作品或章节"))
 }
-fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
-    let bytes = api.image(media)?;
-    let (width, height) = image::ImageReader::new(io::Cursor::new(&bytes))
+fn image_info(source: &Path, file: &Path) -> Result<Value> {
+    let (width, height) = image::ImageReader::open(source)?
         .with_guessed_format()?
         .into_dimensions()
         .map_err(|_| Failure::Input("图片格式无效"))?;
+    if width == 0 || height == 0 {
+        return Err(Failure::Input("图片尺寸无效"));
+    }
+    Ok(json!({"path":file,"width":width,"height":height}))
+}
+
+fn cached_image(r: &Value, file: &Path) -> Result<Option<Value>> {
+    if let Ok(info) = image_info(file, file) {
+        return Ok(Some(info));
+    }
+    if let Some(delay) = r["cache_only_retry_after"].as_str() {
+        return Err(Failure::RateLimited(Some(delay.to_owned())));
+    }
+    Ok(None)
+}
+
+fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let response = api.image_response(media)?;
+    if response.status().as_u16() == 429 {
+        let delay = response.headers().get("retry-after")
+            .and_then(|v| v.to_str().ok()).map(str::to_owned);
+        return Err(Failure::RateLimited(delay));
+    }
+    let response = response.error_for_status().map_err(Error::Transport)?;
+    if response.content_length().is_some_and(|size| size > LIMIT) {
+        return Err(Failure::Input("图片过大"));
+    }
     let parent = file.parent().ok_or(Failure::Input("图片路径无效"))?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::Write::write_all(&mut tmp, &bytes)?;
+    if io::copy(&mut response.take(LIMIT + 1), &mut tmp)? > LIMIT {
+        return Err(Failure::Input("图片过大"));
+    }
+    let info = image_info(tmp.path(), file)?;
     tmp.persist(file).map_err(|e| e.error)?;
-    Ok(json!({"path":file,"width":width,"height":height}))
+    Ok(info)
 }
 fn catalog(path: &Path, comics: Vec<Comic>, total: u32) -> Result<Value> {
     let ids = record(path, comics.iter().map(|c| c.id.clone()))?;
@@ -385,6 +418,11 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
         ),
         "cover" => {
             let key = item(r, "id")?;
+            let file = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?)
+                .join(format!("albums/{key}_3x4.jpg"));
+            if let Some(info) = cached_image(r, &file)? {
+                return Ok(info);
+            }
             let id = resolve(path, key)?;
             let cached = COVERS
                 .lock()
@@ -399,8 +437,6 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                     .thumb
                     .ok_or(Failure::Input("暂无封面"))?
             };
-            let file = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?)
-                .join(format!("albums/{key}_3x4.jpg"));
             save_image(&api, &media, &file)
         }
         "chapter" => {
@@ -443,16 +479,10 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             )
         }
         "page" => {
-            let chapter = &r["chapter"];
+            let chapter = &r["target"];
             let album = item(chapter, "album_id")?;
             let chapter_id = item(chapter, "chapter_id")?;
             let idx = usize::try_from(item(r, "index")?).map_err(|_| Failure::Input("无效页码"))?;
-            let media = serde_json::from_value(
-                chapter["pages"]
-                    .get(idx)
-                    .ok_or(Failure::Input("无效页码"))?
-                    .clone(),
-            )?;
             let root = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?);
             let quality = chapter["quality"]
                 .as_str()
@@ -463,6 +493,10 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             } else {
                 root.join(format!("pica/{album}/{chapter_id}/{quality}/{idx}.img"))
             };
+            if let Some(info) = cached_image(r, &file)? {
+                return Ok(info);
+            }
+            let media = serde_json::from_value(chapter["media"].clone())?;
             save_image(&api, &media, &file)
         }
         "comments" => {
@@ -537,6 +571,10 @@ fn quality_name(quality: Quality) -> &'static str {
 pub fn respond(request: &Value, path: &Path) -> Value {
     match dispatch(request, path) {
         Ok(data) => json!({"data":data}),
+        Err(Failure::RateLimited(delay)) => json!({
+            "error":"图片请求过于频繁",
+            "api_failure":{"kind":"http","code":429,"retry_after":delay}
+        }),
         Err(e) => {
             let (kind, code) = match &e {
                 Failure::Api(Error::Service { status, code, .. })
@@ -559,6 +597,32 @@ pub fn respond(request: &Value, path: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_page_cache_respects_quality_offline_and_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let index = root.join("ids.json");
+        let file = root.join("pica/7/9/high/0.img");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        image::RgbImage::new(2, 3)
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        let mut request = json!({
+            "method":"page", "cache":root, "index":0, "cache_only_retry_after":"17",
+            "target":{"album_id":7,"chapter_id":9,"quality":"high"}
+        });
+        assert_eq!(respond(&request, &index)["data"]["height"], 3);
+        request["target"]["quality"] = json!("low");
+        assert_eq!(respond(&request, &index)["api_failure"]["code"], 429);
+        request["target"]["quality"] = json!("high");
+        request["offline"] = json!(true);
+        assert_eq!(respond(&request, &index)["api_failure"]["retry_after"], "17");
+        let offline = root.join("7/9/high/0.img");
+        fs::create_dir_all(offline.parent().unwrap()).unwrap();
+        fs::copy(file, &offline).unwrap();
+        assert_eq!(respond(&request, &index)["data"]["path"], json!(offline));
+    }
 
     #[test]
     fn catalog_keeps_stable_local_ids_and_account_folders_round_trip() {

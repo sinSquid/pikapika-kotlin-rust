@@ -2,7 +2,10 @@ package app.jasmine.nativeclient
 
 import android.util.LruCache
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,14 +77,30 @@ internal class ChapterPageCache(
 
     private suspend fun <K : Any, V> shared(key: K, flights: ConcurrentHashMap<K, CompletableDeferred<V>>,
         work: suspend () -> V): V {
-        val pending = CompletableDeferred<V>()
-        flights.putIfAbsent(key, pending)?.let { return it.await() }
-        try {
-            return work().also { pending.complete(it) }
-        } catch (error: Throwable) {
-            pending.completeExceptionally(error)
-            throw error
-        } finally { flights.remove(key, pending) }
+        val context = currentCoroutineContext()
+        while (true) {
+            context.ensureActive()
+            val pending = CompletableDeferred<V>()
+            val existing = flights.putIfAbsent(key, pending)
+            if (existing != null) {
+                try {
+                    return existing.await()
+                } catch (canceled: CancellationException) {
+                    // Only the caller that was canceled should stop. The owner has removed its flight.
+                    context.ensureActive()
+                    continue
+                }
+            }
+            try {
+                return work().also { pending.complete(it) }
+            } catch (error: Throwable) {
+                flights.remove(key, pending)
+                pending.completeExceptionally(error)
+                throw error
+            } finally {
+                flights.remove(key, pending)
+            }
+        }
     }
 
     private suspend fun image(index: Int, width: Int, warming: Boolean = false): ReaderPage {
@@ -116,7 +135,8 @@ internal class ChapterPageCache(
         }
     }
 
-    fun localFile(index: Int): java.io.File? = locations[index]?.file ?: localPreview(index)
+    suspend fun localFile(index: Int): java.io.File? =
+        locations[index]?.file ?: withContext(thumbnailIo) { localPreview(index) }
 
     suspend fun thumbnail(index: Int, edge: Int) = localThumbnail(localFile(index), edge)
 
