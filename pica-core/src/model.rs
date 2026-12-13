@@ -6,6 +6,11 @@ enum WireNumber {
     Number(u32),
     Text(String),
 }
+fn optional_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+}
+
 fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     match WireNumber::deserialize(d)? {
         WireNumber::Number(n) => Ok(n),
@@ -73,6 +78,12 @@ pub struct Detail {
     pub is_liked: Option<bool>,
     #[serde(default, deserialize_with = "number")]
     pub likes_count: u32,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub views_count: Option<u64>,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub pages_count: Option<u64>,
+    #[serde(default, deserialize_with = "optional_count")]
+    pub comments_count: Option<u64>,
     pub is_favourite: bool,
     pub allow_download: Option<bool>,
 }

@@ -142,6 +142,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
@@ -1606,10 +1607,30 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 }
             }
         }
-        LaunchedEffect(source, sequence, preloadCount, sampleWidth, showChapters, preloadActive) {
-            if (!preloadActive || showChapters || preloadCount == 0) return@LaunchedEffect
-            snapshotFlow { if (hasDrawnPage) visibleRange to forward else null }.collectLatest { edge ->
-                if (edge == null || edge.first.isEmpty()) return@collectLatest
+        var fastScroll by remember(source) { mutableStateOf(false) }
+        val latestSequence by rememberUpdatedState(sequence)
+        val latestRange by rememberUpdatedState(remember(sequence, display.layout, display.direction) { { visibleRange } })
+        LaunchedEffect(source, preloadCount, sampleWidth, showChapters, preloadActive, display.layout, display.direction) {
+            fastScroll = false
+            if (!preloadActive || showChapters) return@LaunchedEffect
+            val running = mutableMapOf<StripPage, kotlinx.coroutines.Job>()
+            val permits = kotlinx.coroutines.sync.Semaphore(2)
+            var previous = IntRange.EMPTY
+            var lastChange = 0L
+            var settle: kotlinx.coroutines.Job? = null
+            snapshotFlow { if (hasDrawnPage) latestSequence to Triple(latestRange(), forward, fastScroll) else null }.collect { update ->
+                if (update == null) return@collect
+                val (sequence, edge) = update
+                if (edge.first.isEmpty()) return@collect
+                if (previous != edge.first) {
+                    val now = SystemClock.elapsedRealtime()
+                    fastScroll = !previous.isEmpty() && (now - lastChange < 135 ||
+                        kotlin.math.abs(previous.first - edge.first.first) > 1)
+                    previous = edge.first
+                    lastChange = now
+                    settle?.cancel()
+                    if (fastScroll) settle = launch { delay(160); fastScroll = false }
+                }
                 val reverseCount = when (preloadCount) {
                     2 -> 1
                     4, 8 -> 2
@@ -1617,20 +1638,38 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     16 -> 4
                     else -> 0
                 }
+                val targets = linkedSetOf<StripPage>()
                 for (ahead in listOf(edge.second, !edge.second)) {
-                    val count = if (ahead == edge.second) preloadCount else reverseCount
-                    for (distance in 1..count) {
-                        coroutineContext.ensureActive()
+                    val count = when {
+                        ahead != edge.second -> if (fastScroll) 0 else reverseCount
+                        fastScroll -> minOf(2, preloadCount)
+                        else -> preloadCount
+                    }
+                    val pages = (1..count).mapNotNull { distance ->
                         val index = if (ahead) edge.first.last + distance else edge.first.first - distance
-                        if (index !in 0 until sequence.count) break
-                        val (owner, local) = sequence.page(index)
-                        if (owner.cache.peek(local, sampleWidth) != null) continue
-                        try {
-                            val loc = owner.cache.warmFile(local)
-                            owner.sizes[local] = IntSize(loc.width, loc.height)
-                            owner.cache.warmImage(local, sampleWidth)
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { continue }
+                        if (index in 0 until sequence.count) sequence.page(index) else null
+                    }
+                    val boundary = pages.firstOrNull { it.part !== window.current }
+                    if (boundary != null && pages.indexOf(boundary) == 1) targets.add(boundary)
+                    targets.addAll(pages)
+                }
+                val visible = edge.first.filter { it in 0 until sequence.count }.map(sequence::page)
+                running.entries.removeAll { (page, task) ->
+                    if (page !in targets && page !in visible) task.cancel()
+                    !task.isActive
+                }
+                for (page in targets) {
+                    val (owner, local) = page
+                    if (running.containsKey(page) || owner.cache.peek(local, sampleWidth) != null) continue
+                    running[page] = launch {
+                        permits.withPermit {
+                            try {
+                                val loc = owner.cache.warmFile(local)
+                                owner.sizes[local] = IntSize(loc.width, loc.height)
+                                owner.cache.warmImage(local, sampleWidth)
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { /* Visible pages retain their own retry action. */ }
+                        }
                     }
                 }
             }
@@ -1689,10 +1728,18 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         val cell: @Composable (Int, Modifier, Boolean, Boolean, Boolean) -> Unit = { position, modifier, fitWindow, visible, primary ->
             val (owner, index) = sequence.page(position)
             val cache = owner.cache
+            if (owner.size(index) == null && !fitWindow) {
+                LaunchedEffect(owner, index) {
+                    owner.cache.cachedSize(index)?.let { owner.sizes[index] = it }
+                }
+            }
             PageCell(owner, index, sampleWidth, cache::page, modifier.then(inset),
-                fitWindow, stripZoom, panX, wasDisplayed = cache.wasDisplayed(index), allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary,
+                fitWindow, stripZoom, panX, wasDisplayed = cache.wasDisplayed(index), allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary && !fastScroll,
                 preparedPage = firstImage.takeIf { owner === window.origin && index == initialPage } ?: cache.peek(index, sampleWidth),
-                knownSize = owner.size(index),
+                knownSize = owner.size(index) ?: remember(owner, index) {
+                    (1..3).firstNotNullOfOrNull { owner.size(index - it) ?: owner.size(index + it) }
+                        ?.takeIf { it.height.toLong() <= it.width * 4L }
+                },
                 onSizeKnown = { owner.sizes[index] = it },
                 onTap = { toggleControls(it - imageOrigin, viewport) },
                 onShowControls = { showControls = !showControls },

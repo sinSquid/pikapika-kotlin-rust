@@ -1,7 +1,7 @@
 //! Pika transport behind the original Compose-facing reader protocol.
 use pikapika_core::{Api, Comic, Error, Extra, FavouriteAction, Media, Quality, Sort};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::{collections::BTreeMap, fs, io, path::Path, sync::Mutex};
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -81,7 +81,7 @@ fn cached_image(r: &Value, file: &Path) -> Result<Option<Value>> {
     Ok(None)
 }
 
-fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
+fn save_image(api: &Api, media: &Media, file: &Path, offline: bool) -> Result<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let response = api.image_response(media)?;
     if response.status().as_u16() == 429 {
@@ -99,8 +99,12 @@ fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
     let parent = file.parent().ok_or(Failure::Input("图片路径无效"))?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    if io::copy(&mut response.take(LIMIT + 1), &mut tmp)? > LIMIT {
-        return Err(Failure::Input("图片过大"));
+    {
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+        if io::copy(&mut response.take(LIMIT + 1), &mut writer)? > LIMIT {
+            return Err(Failure::Input("图片过大"));
+        }
+        writer.flush()?;
     }
     let info = image_info(tmp.path(), file)?;
     // Network transfers remain concurrent; bound peak memory during full-image validation.
@@ -115,6 +119,10 @@ fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
     reader
         .decode()
         .map_err(|_| Failure::Input("图片数据不完整或尺寸过大"))?;
+    drop(_validation);
+    if offline {
+        tmp.as_file().sync_all()?;
+    }
     tmp.persist(file).map_err(|e| e.error)?;
     Ok(info)
 }
@@ -357,7 +365,8 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let chapters = directory.as_ref();
             Ok(
                 json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,"liked":detail.is_liked,"likes_count":detail.likes_count,
-                "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"published":detail.created_at,"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
+                "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"total_views":detail.views_count,"total_photos":detail.pages_count,"comment_total":detail.comments_count,
+                "published":detail.created_at,"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
             )
         }
         "toggle_favorite" => {
@@ -393,7 +402,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                     .thumb
                     .ok_or(Failure::Input("暂无封面"))?
             };
-            save_image(&api, &media, &file)
+            save_image(&api, &media, &file, false)
         }
         "chapter" => {
             let album = item(r, "album")?;
@@ -444,7 +453,8 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 Some(media) => format!("{idx}-{:x}.img", md5::compute(media)),
                 None => format!("{idx}.img"),
             };
-            let file = if r["offline"].as_bool() == Some(true) {
+            let offline = r["offline"].as_bool() == Some(true);
+            let file = if offline {
                 root.join(format!("{album}/{chapter_id}/{quality}/{name}"))
             } else {
                 root.join(format!("pica/{album}/{chapter_id}/{quality}/{name}"))
@@ -457,7 +467,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 return Err(Failure::RateLimited(Some(delay.to_owned())));
             }
             let media = serde_json::from_value(chapter["media"].clone())?;
-            save_image(&api, &media, &file)
+            save_image(&api, &media, &file, offline)
         }
         "comments" => {
             let id = resolve(path, item(r, "album")?)?;

@@ -42,29 +42,6 @@ internal fun PikaSubscriptionIcon(album: Album, account: AccountSession?, enable
 }
 
 @Composable
-internal fun PikaTagAction(album: Album, account: AccountSession?) {
-    val owner = account?.uid ?: return
-    if (album.tags.isEmpty()) return
-    var picker by remember(album.id, owner) { mutableStateOf(false) }
-    TextButton(onClick = { picker = true }) { Text("收藏标签") }
-    if (picker)
-        JasmineDialog("收藏标签", { picker = false }, scrollable = true) {
-            album.tags.forEach { tag ->
-                TextButton(
-                    onClick = {
-                        val data = PikaApplication.shelf(owner, "tags")
-                        data.put(tag, true)
-                        PikaApplication.saveShelf(owner, "tags", data)
-                        picker = false
-                    }
-                ) {
-                    Text(tag)
-                }
-            }
-        }
-}
-
-@Composable
 internal fun PikaShelf(owner: Long, close: () -> Unit, search: (String) -> Unit) {
     var tags by remember(owner) { mutableStateOf(PikaApplication.shelf(owner, "tags")) }
     JasmineDialog(

@@ -119,6 +119,7 @@ internal fun AlbumScreen(
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
+    var expandedTerms by rememberSaveable(album.id) { mutableStateOf(emptyList<String>()) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
     var selectedTab by rememberSaveable(album.id) { mutableStateOf(0) }
     val detailTab = if (selectedTab == 2 && album.authors.isEmpty()) 3 else selectedTab
@@ -241,7 +242,7 @@ internal fun AlbumScreen(
 
     val overview: LazyListScope.() -> Unit = {
         item {
-            Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
                 Box(Modifier.fillMaxWidth()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                         BookCover(album.id, gateway, format = CoverFormat.Detail)
@@ -259,17 +260,21 @@ internal fun AlbumScreen(
                             if (album.authors.isNotEmpty()) AlbumSearchTerms(
                                 album.authors, "、", MaterialTheme.typography.bodyMedium, enabled && !posting,
                             ) { onSearchTerm(it, 2) }
-                            PikaTagAction(album, account)
-                            album.published?.let { Text("发布  $it", fontSize = 12.sp, color = colors.onSurfaceVariant) }
-                            album.updated?.let {
-                                val date = remember(it) { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date(it)) }
-                                Text("更新  $date", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                album.published?.let {
+                                    Text("发布 $it", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+                                }
+                                album.updated?.let {
+                                    val date = remember(it) {
+                                        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date(it))
+                                    }
+                                    Text("更新 $date", fontSize = 12.sp, color = colors.onSurfaceVariant, maxLines = 1)
+                                }
                             }
                         }
                     }
 
                 }
-                AlbumStatistics(album, like)
                 Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                     val actionColors = LocalActionIconColors.current
                     AlbumActionIcon(
@@ -297,14 +302,9 @@ internal fun AlbumScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val actionColors = LocalActionIconColors.current
+                    Box(Modifier.weight(1f)) { AlbumStatistics(album, like) }
                     key(account?.uid) {
                         PikaSubscriptionIcon(album, account, enabled && !posting, toast)
-                        AlbumActionIcon(
-                            if (album.liked == true) JasmineGlyph.LikeFilled else JasmineGlyph.Like,
-                            like.label, like.enabled,
-                            if (album.liked == true) actionColors.favorite else colors.onSurfaceVariant,
-                            waiting = like.busy, onClick = like.click,
-                        )
                     }
                     val favorite = album.favorite == true
                     val canFavorite = enabled && account != null && album.favorite != null && !favoriteBusy
@@ -320,7 +320,9 @@ internal fun AlbumScreen(
                     )
 
                 }
-                AlbumTerms(album, enabled && !posting, onSearchTerm)
+                AlbumTerms(album, enabled && !posting, expandedTerms, { label ->
+                    expandedTerms = if (label in expandedTerms) expandedTerms - label else expandedTerms + label
+                }, onSearchTerm)
             }
         }
         if (album.description.isNotBlank()) item {
@@ -549,7 +551,7 @@ internal fun AlbumScreen(
 @Composable
 private fun AlbumSearchTerms(
     terms: List<String>, separator: String, style: TextStyle, enabled: Boolean,
-    maxLines: Int = Int.MAX_VALUE, overflowed: (Boolean) -> Unit = {}, onSearch: (String) -> Unit,
+    maxLines: Int = Int.MAX_VALUE, onSearch: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val link = TextLinkStyles(style = SpanStyle(color = colors.primary),
@@ -562,8 +564,7 @@ private fun AlbumSearchTerms(
             } else append(term)
         }
     }
-    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
-        onTextLayout = { overflowed(it.hasVisualOverflow) })
+    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -645,23 +646,23 @@ private fun AlbumStatistics(album: Album, like: LikeAction) {
     val colors = MaterialTheme.colorScheme
     val status = LocalJasmineColors.current.status
     if (album.views == null && album.likes == null && album.photos == null) return
-    Row(Modifier.fillMaxWidth().height(32.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+    Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         @Composable
         fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color, action: LikeAction? = null) {
             if (value == null) return
-            val modifier = if (action == null) Modifier else Modifier.clickable(
+            val modifier = if (action == null) Modifier else Modifier.height(48.dp).clickable(
                 enabled = action.enabled, role = Role.Button, onClickLabel = action.label, onClick = action.click)
             Row(modifier.semantics(mergeDescendants = true) { contentDescription = "$label $value" },
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                JasmineIcon(glyph, Modifier.size(16.dp), tint)
+                JasmineIcon(glyph, Modifier.size(if (action == null) 16.dp else 24.dp), tint)
                 Text(compactCount(value), Modifier.padding(start = 4.dp), color = colors.onSurfaceVariant,
-                    fontSize = 12.sp, maxLines = 1)
+                    fontSize = if (action == null) 12.sp else 13.sp, maxLines = 1)
             }
         }
         Stat("观看", album.views, JasmineGlyph.Eye, status.views)
         Stat("点赞", album.likes, if (album.liked == true) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
-            status.likes, like)
+            if (album.liked == true) colors.primary else colors.onSurfaceVariant, like)
         Stat("图片", album.photos, JasmineGlyph.Photo, status.photos)
     }
 }
@@ -675,20 +676,29 @@ private fun ExpandDetail(label: String, open: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-private fun AlbumTerms(album: Album, enabled: Boolean, search: (String, Int) -> Unit) {
+private fun AlbumTerms(album: Album, enabled: Boolean, expanded: List<String>, toggle: (String) -> Unit,
+    search: (String, Int) -> Unit) {
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp)
+    val separator = "    "
     @Composable
     fun Group(label: String, values: List<String>, field: Int) {
         if (values.isEmpty()) return
-        var open by rememberSaveable(album.id, label) { mutableStateOf(false) }
-        var overflow by remember(album.id, label) { mutableStateOf(false) }
+        val open = label in expanded
+        val terms = remember(values) { values.joinToString(separator) }
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.width(36.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Box(Modifier.weight(1f)) {
-                AlbumSearchTerms(values, "    ", MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp),
-                    enabled, maxLines = if (open) Int.MAX_VALUE else 1,
-                    overflowed = { if (!open) overflow = it }) { search(it, field) }
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val overflow = measurer.measure(terms, style, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)).hasVisualOverflow
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        AlbumSearchTerms(values, separator, style, enabled,
+                            maxLines = if (open) Int.MAX_VALUE else 1) { search(it, field) }
+                    }
+                    if (overflow) ExpandDetail(label, open) { toggle(label) }
+                }
             }
-            if (open || overflow) ExpandDetail(label, open) { open = !open }
         }
     }
     Group("标签", album.tags, 3)

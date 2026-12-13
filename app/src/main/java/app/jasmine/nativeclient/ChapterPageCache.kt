@@ -2,6 +2,7 @@ package app.jasmine.nativeclient
 
 import android.util.LruCache
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,7 +32,7 @@ internal class ChapterPageCache(
     private val locations = ConcurrentHashMap<Int, PageLocation>()
     private val locating = ConcurrentHashMap<Int, CompletableDeferred<PageLocation>>()
     private val decoding = ConcurrentHashMap<ImageKey, CompletableDeferred<ReaderPage>>()
-    private val foreground = MutableStateFlow(0)
+
     // Keys hold no bitmap references. Pixel storage is charged to the same budget as covers.
     private val keys = object : LruCache<ImageKey, Int>(minOf(24 * 1024 * 1024L, Runtime.getRuntime().maxMemory() / 12).toInt()) {
         override fun sizeOf(key: ImageKey, value: Int) = value
@@ -72,7 +73,7 @@ internal class ChapterPageCache(
 
     private suspend fun location(index: Int): PageLocation = locations[index]?.takeIf { it.file.isFile }
         ?: shared(index, locating) {
-            locations[index]?.takeIf { it.file.isFile } ?: locate(index).also { locations[index] = it }
+            locations[index]?.takeIf { it.file.isFile } ?: files.withPermit { locate(index) }.also { locations[index] = it }
         }
 
     private suspend fun <K : Any, V> shared(key: K, flights: ConcurrentHashMap<K, CompletableDeferred<V>>,
@@ -111,14 +112,15 @@ internal class ChapterPageCache(
         return shared(key, decoding) {
             peek(index, width) ?: run {
                 val page = try {
-                    decode(file, width)
+                    decodes.withPermit { decode(file, width) }
                 } catch (error: java.io.IOException) {
                     if (file.file.isFile) {
                         if (invalidate == null) throw error
                         invalidate.invoke(file)
                     }
                     locations.remove(index, file)
-                    decode(location(index), width)
+                    val retry = location(index)
+                    decodes.withPermit { decode(retry, width) }
                 }
                 synchronized(keys) {
                     val bytes = page.bitmap.allocationByteCount
@@ -137,6 +139,14 @@ internal class ChapterPageCache(
 
     suspend fun localFile(index: Int): java.io.File? =
         locations[index]?.file ?: withContext(thumbnailIo) { localPreview(index) }
+
+    suspend fun cachedSize(index: Int): androidx.compose.ui.unit.IntSize? = withContext(thumbnailIo) {
+        val path = localPreview(index) ?: return@withContext null
+        val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path.path, options)
+        if (options.outWidth > 0 && options.outHeight > 0)
+            androidx.compose.ui.unit.IntSize(options.outWidth, options.outHeight) else null
+    }
 
     suspend fun thumbnail(index: Int, edge: Int) = localThumbnail(localFile(index), edge)
 
@@ -190,6 +200,9 @@ internal class ChapterPageCache(
     companion object {
         private val thumbnailIo = Dispatchers.IO.limitedParallelism(1)
         private val readerIo = Dispatchers.IO.limitedParallelism(2)
-        private val preloadIo = Dispatchers.IO.limitedParallelism(1)
+        private val foreground = MutableStateFlow(0)
+        private val files = kotlinx.coroutines.sync.Semaphore(3)
+        private val decodes = kotlinx.coroutines.sync.Semaphore(2)
+        private val preloadIo = Dispatchers.IO.limitedParallelism(2)
     }
 }
