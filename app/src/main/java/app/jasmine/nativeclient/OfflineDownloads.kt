@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import kotlin.coroutines.coroutineContext
@@ -48,6 +49,21 @@ internal data class DownloadEntry(
     val downloadedPages: Int,
     val created: Long = 0,
 )
+
+private fun PageLocation.isReadable(): Boolean {
+    if (width <= 0 || height <= 0 || !file.isFile || file.length() == 0L) return false
+    val options = android.graphics.BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+        android.graphics.BitmapFactory.decodeFile(file.path, this)
+        if (outWidth != width || outHeight != height) return false
+        inJustDecodeBounds = false
+        inSampleSize = 1
+        while (maxOf(width, height) / inSampleSize > 256) inSampleSize *= 2
+    }
+    val bitmap = android.graphics.BitmapFactory.decodeFile(file.path, options) ?: return false
+    bitmap.recycle()
+    return true
+}
 
 internal data class OfflineChapter(val title: String, val files: List<PageLocation>, val next: ChapterLink? = null)
 
@@ -114,19 +130,45 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     fun observe(account: Long) = merge(changes, pageChanges.drop(1).sample(250L))
         .conflate().map { withContext(Dispatchers.IO) { list(account) } }
 
-    fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
-        """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
-            CASE WHEN d.total > 0 THEN (
-                SELECT COUNT(*) FROM download_pages p
-                WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter AND p.page>=0 AND p.page<d.total
-            ) ELSE 0 END, d.created
-            FROM downloads d WHERE d.account=? ORDER BY d.album_title, d.album, d.chapter""",
-        arrayOf(account.toString()),
-    ).use { cursor ->
-        buildList {
+    fun legacyIds(album: Long): JSONObject {
+        val result = JSONObject()
+        readableDatabase.rawQuery(
+            "SELECT chapter, manifest FROM downloads WHERE album=? AND manifest IS NOT NULL ORDER BY created DESC, account",
+            arrayOf(album.toString()),
+        ).use { cursor ->
             while (cursor.moveToNext()) {
-                add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                    cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7)))
+                val chapter = cursor.getLong(0)
+                if (result.has(chapter.toString())) continue
+                val data = parseManifest(cursor.getString(1), album, chapter) ?: continue
+                val remote = data.opt("remote_id") as? String ?: continue
+                if (remote.isNotBlank()) result.put(chapter.toString(), remote)
+            }
+        }
+        return result
+    }
+
+    fun find(key: DownloadKey) = list(key.account, key.album, key.chapter).firstOrNull()
+
+    fun list(account: Long, album: Long? = null, chapter: Long? = null): List<DownloadEntry> {
+        val conditions = buildList {
+            add("d.account=?")
+            if (album != null) add("d.album=?")
+            if (chapter != null) add("d.chapter=?")
+        }.joinToString(" AND ")
+        return readableDatabase.rawQuery(
+            """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
+                CASE WHEN d.state='ready' THEN d.total WHEN d.total > 0 THEN (
+                    SELECT COUNT(*) FROM download_pages p
+                    WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter AND p.page>=0 AND p.page<d.total
+                ) ELSE 0 END, d.created
+                FROM downloads d WHERE $conditions ORDER BY d.album_title, d.album, d.chapter""",
+            listOfNotNull(account, album, chapter).map { it.toString() }.toTypedArray(),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
+                        cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7)))
+                }
             }
         }
     }
@@ -160,20 +202,44 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         if (updated) changed()
     }
 
+    private fun parseManifest(raw: String, album: Long, chapter: Long): JSONObject? = try {
+        JSONObject(raw).takeIf { it.optLong("album_id") == album && it.optLong("chapter_id") == chapter }
+    } catch (_: JSONException) {
+        null
+    }
+
     fun manifest(key: DownloadKey): Chapter? = readableDatabase.query(
         "downloads", arrayOf("manifest"), match, key.arguments(), null, null, null,
     ).use { cursor ->
         if (!cursor.moveToFirst() || cursor.isNull(0)) null else {
-            val payload = JSONObject(cursor.getString(0))
-            Chapter(payload.getString("title"), payload.getJSONArray("pages").length(), payload)
+            val payload = parseManifest(cursor.getString(0), key.album, key.chapter) ?: return@use null
+            val pages = payload.optJSONArray("pages") ?: return@use null
+            if ((0 until pages.length()).any { index ->
+                    val media = pages.optJSONObject(index)
+                    (media?.opt("path") as? String).isNullOrBlank() ||
+                        (media?.opt("fileServer") as? String).isNullOrBlank()
+                }) return@use null
+            Chapter(payload.optString("title"), pages.length(), payload)
         }
     }
 
     fun saveManifest(key: DownloadKey, chapter: Chapter) {
-        update(key, ContentValues().apply {
-            put("manifest", chapter.payload.toString())
-            put("total", chapter.pageCount)
-        })
+        check(chapter.pageCount > 0)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            // A replacement manifest can reorder pages. Only the resource-keyed file cache is reusable.
+            db.delete("download_pages", match, key.arguments())
+            val values = ContentValues().apply {
+                put("manifest", chapter.payload.toString())
+                put("total", chapter.pageCount)
+            }
+            check(db.update("downloads", values, match, key.arguments()) == 1)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        changed()
     }
 
     fun savePage(key: DownloadKey, index: Int, location: PageLocation) {
@@ -195,15 +261,25 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     }
 
     fun open(entry: DownloadEntry): OfflineChapter {
-        check(entry.state == "ready" && entry.total > 0)
+        check(entry.state == "ready")
         val downloaded = pages(entry.key)
-        val files = List(entry.total) { index -> downloaded.getValue(index).also { check(it.file.isFile) } }
+        if (entry.total <= 0 || (0 until entry.total).any { downloaded[it]?.file?.isFile != true }) {
+            markCorrupt(entry.key)
+            error("离线图片缺失")
+        }
+        val files = List(entry.total) { index -> downloaded.getValue(index) }
         val key = entry.key
         val next = readableDatabase.rawQuery("SELECT next_id,next_title FROM downloads WHERE account=? AND album=? AND chapter=?",
             arrayOf(key.account.toString(), key.album.toString(), key.chapter.toString())).use {
             if (it.moveToFirst() && !it.isNull(0)) ChapterLink(it.getLong(0), it.getString(1)) else null
         }
         return OfflineChapter(entry.chapterTitle, files, next)
+    }
+
+    fun markCorrupt(key: DownloadKey) {
+        val updated = writableDatabase.update("downloads", ContentValues().apply { put("state", "failed") },
+            "$match AND state='ready' AND manifest IS NOT NULL", key.arguments())
+        if (updated > 0) changed()
     }
 
     fun delete(key: DownloadKey, root: File) {
@@ -266,6 +342,13 @@ internal class OfflineDownloads(
             val key = DownloadKey(account ?: 0L, album.id, chapter.id)
             chapterLock(key).withLock {
                 store.enqueue(key, album.title, chapter.title, successors[chapter.id])
+                if (store.currentState(key) == "ready") {
+                    val count = store.find(key)?.total ?: return@withLock
+                    val pages = store.pages(key)
+                    if (count == 0 || (0 until count).any { pages[it]?.file?.isFile != true }) {
+                        store.markCorrupt(key)
+                    }
+                }
                 schedule(key)
             }
         }
@@ -431,13 +514,21 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         )
                         val root = applicationContext.filesDir.resolve("offline-images").resolve(account.toString())
                         store.state(key, "running")
-                        val chapter = store.manifest(key) ?: gateway.chapter(key.album, key.chapter)
+                        val chapter = store.manifest(key)?.takeIf { it.pageCount > 0 } ?: gateway.chapter(key.album, key.chapter)
                             .also { store.saveManifest(key, it) }
+                        check(chapter.pageCount > 0)
                         val existing = store.pages(key)
                         for (index in 0 until chapter.pageCount) {
                             coroutineContext.ensureActive()
-                            if (existing[index]?.file?.isFile == true) continue
-                            val page = gateway.downloadPage(chapter, index, root)
+                            val previous = existing[index]
+                            if (previous != null && previous.isReadable()) continue
+                            var page = gateway.downloadPage(chapter, index, root, repair = previous != null)
+                            if (!page.isReadable()) {
+                                check(previous == null)
+                                coroutineContext.ensureActive()
+                                page = gateway.downloadPage(chapter, index, root, repair = true)
+                                check(page.isReadable())
+                            }
                             coroutineContext.ensureActive()
                             store.savePage(key, index, page)
                         }

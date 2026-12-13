@@ -282,7 +282,7 @@ internal fun AlbumScreen(
                 ) {
                     val actionColors = LocalActionIconColors.current
                     key(account?.uid) {
-                        PikaSubscriptionIcon(album, account, enabled && !posting)
+                        PikaSubscriptionIcon(album, account, enabled && !posting, toast)
                         PikaLike(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
                     }
                     val favorite = album.favorite == true

@@ -1,12 +1,14 @@
 //! Pika transport behind the original Compose-facing reader protocol.
 use pikapika_core::{Api, Comic, Error, Extra, FavouriteAction, Media, Quality, Sort};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io, path::Path, sync::Mutex};
 use std::io::Read;
+use std::{collections::BTreeMap, fs, io, path::Path, sync::Mutex};
 
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
     #[error("图片请求过于频繁")]
     RateLimited(Option<String>),
     #[error(transparent)]
@@ -18,7 +20,8 @@ enum Failure {
     #[error("{0}")]
     Input(&'static str),
 }
-static IDS: Mutex<()> = Mutex::new(());
+mod store;
+use store::{record, resolve};
 #[derive(PartialEq)]
 struct Network {
     proxy: Option<String>,
@@ -52,46 +55,6 @@ fn client(r: &Value) -> Result<Api> {
     *cache = Some((network, api.clone()));
     Ok(api)
 }
-type Ids = BTreeMap<u64, String>;
-
-fn index(path: &Path) -> Result<Ids> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Ids::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn record(path: &Path, ids: impl IntoIterator<Item = String>) -> Result<Vec<u64>> {
-    let _guard = IDS.lock().map_err(|_| Failure::Input("索引不可用"))?;
-    let mut map = index(path)?;
-    let mut reverse: BTreeMap<String, u64> = map.iter().map(|(k, v)| (v.clone(), *k)).collect();
-    let mut changed = false;
-    let mut resolved = Vec::new();
-    for id in ids {
-        if let Some(key) = reverse.get(&id) {
-            resolved.push(*key);
-            continue;
-        }
-        let key = map.last_key_value().map_or(1, |(k, _)| k + 1);
-        map.insert(key, id.clone());
-        reverse.insert(id, key);
-        resolved.push(key);
-        changed = true;
-    }
-    if changed {
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec(&map)?)?;
-        fs::rename(tmp, path)?;
-    }
-    Ok(resolved)
-}
-
-fn resolve(path: &Path, id: u64) -> Result<String> {
-    index(path)?
-        .remove(&id)
-        .ok_or(Failure::Input("找不到作品，请从发现页重新打开"))
-}
 fn item(request: &Value, key: &str) -> Result<u64> {
     request[key]
         .as_u64()
@@ -102,7 +65,7 @@ fn image_info(source: &Path, file: &Path) -> Result<Value> {
         .with_guessed_format()?
         .into_dimensions()
         .map_err(|_| Failure::Input("图片格式无效"))?;
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
         return Err(Failure::Input("图片尺寸无效"));
     }
     Ok(json!({"path":file,"width":width,"height":height}))
@@ -122,8 +85,11 @@ fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let response = api.image_response(media)?;
     if response.status().as_u16() == 429 {
-        let delay = response.headers().get("retry-after")
-            .and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         return Err(Failure::RateLimited(delay));
     }
     let response = response.error_for_status().map_err(Error::Transport)?;
@@ -137,6 +103,18 @@ fn save_image(api: &Api, media: &Media, file: &Path) -> Result<Value> {
         return Err(Failure::Input("图片过大"));
     }
     let info = image_info(tmp.path(), file)?;
+    // Network transfers remain concurrent; bound peak memory during full-image validation.
+    static VALIDATION: Mutex<()> = Mutex::new(());
+    let _validation = VALIDATION
+        .lock()
+        .map_err(|_| Failure::Input("图片校验不可用"))?;
+    let mut reader = image::ImageReader::open(tmp.path())?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|_| Failure::Input("图片数据不完整或尺寸过大"))?;
     tmp.persist(file).map_err(|e| e.error)?;
     Ok(info)
 }
@@ -236,40 +214,13 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
     }
     let (_, folders) = read_folders(path, r)?;
     let newest_first = r["order"].as_str() != Some("da");
-    let mut data = if folder == 0 {
-        let list = api.favourites(newest_first, page)?;
-        catalog(path, list.docs, list.total)?
+    let ids = if folder == 0 {
+        None
     } else {
-        let mut n = 1;
-        let mut matched = Vec::new();
-        let local = index(path)?;
-        let ids: std::collections::BTreeSet<_> = folders
-            .books
-            .iter()
-            .filter(|(_, f)| **f == folder)
-            .filter_map(|(id, _)| local.get(id))
-            .collect();
-        if !ids.is_empty() {
-            loop {
-                let list = api.favourites(newest_first, n)?;
-                matched.extend(list.docs.into_iter().filter(|c| ids.contains(&c.id)));
-                if n >= list.pages || matched.len() == ids.len() {
-                    break;
-                }
-                n += 1;
-            }
-        }
-        let total = matched.len() as u32;
-        catalog(
-            path,
-            matched
-                .into_iter()
-                .skip((page.saturating_sub(1) as usize) * 20)
-                .take(20)
-                .collect(),
-            total,
-        )?
+        Some(store::folder_ids(path, &folders, folder)?)
     };
+    let (docs, total) = store::favorite_page(api, path, r, newest_first, page, ids.as_ref())?;
+    let mut data = catalog(path, docs, total)?;
     data["folders"] = Value::Array(
         folders
             .names
@@ -394,28 +345,25 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let key = item(r, "id")?;
             let id = resolve(path, key)?;
             let detail = api.detail(&id)?;
-            let mut chapters = Vec::new();
-            let mut n = 1;
-            loop {
-                let list = api.episodes(&id, n)?;
-                chapters.extend(
-                    list.docs.into_iter().map(
-                        |e| json!({"id":u64::from(e.order)+1,"title":e.title,"remote_id":e.id}),
-                    ),
-                );
-                if n >= list.pages {
-                    break;
-                }
-                n += 1;
-            }
+            let directory = store::directory(&api, path, r, key, &id)?;
+            let chapters = directory.as_ref();
             Ok(
                 json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,"liked":detail.is_liked,"likes_count":detail.likes_count,
                 "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
             )
         }
-        "toggle_favorite" => Ok(
-            json!({"favorite":api.toggle_favourite(&resolve(path,item(r,"id")?)?)?==FavouriteAction::Added}),
-        ),
+        "toggle_favorite" => {
+            let id = resolve(path, item(r, "id")?)?;
+            let action = api.toggle_favourite(&id);
+            store::invalidate_favorites(
+                path,
+                r,
+                &id,
+                matches!(&action, Ok(FavouriteAction::Added)),
+                action.is_err(),
+            );
+            Ok(json!({"favorite":action?==FavouriteAction::Added}))
+        }
         "cover" => {
             let key = item(r, "id")?;
             let file = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?)
@@ -443,26 +391,19 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let album = item(r, "album")?;
             let chapter = item(r, "chapter")?;
             let id = resolve(path, album)?;
-            let order = chapter
-                .checked_sub(1)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or(Failure::Input("无效章序"))?;
+            let directory = store::directory(&api, path, r, album, &id)?;
+            let ep = directory
+                .iter()
+                .find(|ep| ep["id"] == chapter)
+                .ok_or(Failure::Input("章节已不存在"))?;
+            let order =
+                u32::try_from(item(ep, "order")?).map_err(|_| Failure::Input("无效章序"))?;
+            let remote_id = &ep["remote_id"];
             let quality = match r["quality"].as_str() {
                 Some("high") => Quality::High,
                 Some("medium") => Quality::Medium,
                 Some("low") => Quality::Low,
                 _ => Quality::Original,
-            };
-            let mut ep_page = 1;
-            let remote_id = loop {
-                let eps = api.episodes(&id, ep_page)?;
-                if let Some(ep) = eps.docs.into_iter().find(|ep| ep.order == order) {
-                    break ep.id;
-                }
-                if ep_page >= eps.pages {
-                    return Err(Failure::Input("章节已不存在"));
-                }
-                ep_page += 1;
             };
             let mut pages = Vec::new();
             let mut n = 1;
@@ -473,6 +414,9 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                     break;
                 }
                 n += 1;
+            }
+            if pages.is_empty() {
+                return Err(Failure::Input("章节没有可用图片"));
             }
             Ok(
                 json!({"album_id":album,"chapter_id":chapter,"title":format!("第 {order} 章"),"remote_id":remote_id,"quality":quality_name(quality),"pages":pages}),
@@ -488,13 +432,21 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 .as_str()
                 .filter(|v| matches!(*v, "low" | "medium" | "high"))
                 .unwrap_or("original");
-            let file = if r["offline"].as_bool() == Some(true) {
-                root.join(format!("{album}/{chapter_id}/{quality}/{idx}.img"))
-            } else {
-                root.join(format!("pica/{album}/{chapter_id}/{quality}/{idx}.img"))
+            let name = match chapter["media"]["path"].as_str() {
+                Some(media) => format!("{idx}-{:x}.img", md5::compute(media)),
+                None => format!("{idx}.img"),
             };
-            if let Some(info) = cached_image(r, &file)? {
-                return Ok(info);
+            let file = if r["offline"].as_bool() == Some(true) {
+                root.join(format!("{album}/{chapter_id}/{quality}/{name}"))
+            } else {
+                root.join(format!("pica/{album}/{chapter_id}/{quality}/{name}"))
+            };
+            if r["refresh"] != true {
+                if let Some(info) = cached_image(r, &file)? {
+                    return Ok(info);
+                }
+            } else if let Some(delay) = r["cache_only_retry_after"].as_str() {
+                return Err(Failure::RateLimited(Some(delay.to_owned())));
             }
             let media = serde_json::from_value(chapter["media"].clone())?;
             save_image(&api, &media, &file)
@@ -617,7 +569,10 @@ mod tests {
         assert_eq!(respond(&request, &index)["api_failure"]["code"], 429);
         request["target"]["quality"] = json!("high");
         request["offline"] = json!(true);
-        assert_eq!(respond(&request, &index)["api_failure"]["retry_after"], "17");
+        assert_eq!(
+            respond(&request, &index)["api_failure"]["retry_after"],
+            "17"
+        );
         let offline = root.join("7/9/high/0.img");
         fs::create_dir_all(offline.parent().unwrap()).unwrap();
         fs::copy(file, &offline).unwrap();

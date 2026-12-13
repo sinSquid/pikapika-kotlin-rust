@@ -6,11 +6,14 @@ import java.io.File
 class PikaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        instance = this
         prefs = getSharedPreferences("pika_reader", MODE_PRIVATE)
         idFile = filesDir.resolve("pica-ids.json")
     }
 
     internal companion object {
+        lateinit var instance: PikaApplication
+            private set
         private lateinit var prefs: android.content.SharedPreferences
 
         fun listPreference(key: String): String? = prefs.getString(key, null)

@@ -43,7 +43,7 @@ pub struct Category {
     #[serde(default, rename = "isWeb")]
     pub is_web: bool,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Comic {
     #[serde(rename = "_id")]
     pub id: String,

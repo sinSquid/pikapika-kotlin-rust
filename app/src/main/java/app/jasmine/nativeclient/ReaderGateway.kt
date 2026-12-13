@@ -169,6 +169,7 @@ internal class ReaderGateway(
     fun updateImages(origin: String?) { images = origin }
 
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
+    val routeKey get() = listOf(apiOrigin, images, proxy).toString()
 
     val favoriteDirectory = FavoriteDirectories.get(apiOrigin, session?.uid)
 
@@ -322,7 +323,7 @@ internal class ReaderGateway(
         )
     }
 
-    suspend fun album(id: Long): Album = measuredApi("album", JSONObject().put("method", "album").put("id", id)) { data ->
+    suspend fun album(id: Long, refresh: Boolean = false): Album = measuredApi("album", JSONObject().put("method", "album").put("id", id).put("refresh", refresh)) { data ->
         val chapters = data.getJSONArray("chapters")
         Album(
             data.getLong("id"),
@@ -414,8 +415,8 @@ internal class ReaderGateway(
         return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
-    suspend fun chapter(album: Long, chapter: Long): Chapter = measuredApi(
-        "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter),
+    suspend fun chapter(album: Long, chapter: Long, refresh: Boolean = false): Chapter = measuredApi(
+        "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter).put("refresh", refresh),
     ) { data -> Chapter(data.getString("title"), data.getJSONArray("pages").length(), data) }
 
     fun onlinePages(chapter: Chapter, refreshIndex: Int? = null): ChapterPageCache {
@@ -425,15 +426,17 @@ internal class ReaderGateway(
         val chapterPath = "pica/${manifest.getLong("album_id")}/${manifest.getLong("chapter_id")}"
         val quality = manifest.optString("quality", "original")
         cache.protect(guard, root.resolve(chapterPath))
-        val fresh = root.resolve(".refreshes/" + java.util.UUID.randomUUID())
-        if (refreshIndex != null) cache.protect(fresh, fresh)
         return ChapterPageCache(cache,
-        onRelease = { cache.unprotect(guard); if (refreshIndex != null) cache.unprotect(fresh) },
-        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, if (index == refreshIndex) fresh else directory) } },
+        onRelease = { cache.unprotect(guard) },
+        locate = { index -> cache.read(session?.uid) { directory ->
+            fetch(chapter, index, directory, repair = index == refreshIndex)
+        } },
         localPreview = { index ->
+            val path = manifest.getJSONArray("pages").getJSONObject(index).getString("path")
+            val digest = java.security.MessageDigest.getInstance("MD5").digest(path.toByteArray())
+                .joinToString("") { "%02x".format(it) }
             cache.read(session?.uid) { directory ->
-                val base = if (index == refreshIndex) fresh else directory
-                base.resolve("$chapterPath/$quality/$index.img").takeIf { it.isFile }
+                directory.resolve("$chapterPath/$quality/$index-$digest.img").takeIf { it.isFile }
             }
         },
         decode = { location, width -> cache.read(session?.uid) { decodePage(location, width) } },
@@ -444,13 +447,21 @@ internal class ReaderGateway(
         )
     }
 
-    fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, ::decodePage)
+    fun offlinePages(chapter: OfflineChapter, onCorrupt: () -> Unit = {}) =
+        ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, { location, width ->
+            try {
+                decodePage(location, width)
+            } catch (error: IOException) {
+                onCorrupt()
+                throw error
+            }
+        })
 
-    suspend fun downloadPage(chapter: Chapter, index: Int, root: File): PageLocation = withContext(Dispatchers.IO) {
-        fetch(chapter, index, root, offline = true)
+    suspend fun downloadPage(chapter: Chapter, index: Int, root: File, repair: Boolean = false): PageLocation = withContext(Dispatchers.IO) {
+        fetch(chapter, index, root, offline = true, repair = repair)
     }
 
-    private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false): PageLocation {
+    private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false, repair: Boolean = false): PageLocation {
         val manifest = chapter.payload
         val target = JSONObject()
             .put("album_id", manifest.getLong("album_id"))
@@ -458,7 +469,7 @@ internal class ReaderGateway(
             .put("quality", manifest.optString("quality", "original"))
             .put("media", manifest.getJSONArray("pages").getJSONObject(index))
         val data = invoke(JSONObject().put("method", "page").put("target", target)
-            .put("index", index).put("cache", directory.absolutePath).put("offline", offline))
+            .put("index", index).put("cache", directory.absolutePath).put("offline", offline).put("refresh", repair))
         return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"))
     }
 
@@ -649,7 +660,17 @@ internal class ReaderGateway(
         }
         if (snapshot != null) request.put("session", snapshot.payload)
         request.put("pica_index", PikaApplication.idFile.absolutePath)
-        if (request.optString("method") == "chapter") request.put("quality", PikaApplication.quality())
+        val method = request.optString("method")
+        if (method == "chapter") request.put("quality", PikaApplication.quality())
+        val migration = if (method == "album" || method == "chapter") {
+            val album = request.getLong(if (method == "album") "id" else "album")
+            val key = "chapter_mapping_v1:$album"
+            if (PikaApplication.listPreference(key) == null) {
+                val saved = OfflineStore(PikaApplication.instance).use { it.legacyIds(album) }
+                if (saved.length() > 0) request.put("legacy_ids", saved)
+                key
+            } else null
+        } else null
         val response = NativeCore.request(request.toString()) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
         if (snapshot != null) SessionVault.accept(snapshot, parsed)
@@ -669,7 +690,9 @@ internal class ReaderGateway(
             }
             throw IOException(error)
         }
-        return parsed.getJSONObject("data")
+        val data = parsed.getJSONObject("data")
+        if (migration != null) PikaApplication.saveListPreference(migration, "1")
+        return data
     }
 
 }

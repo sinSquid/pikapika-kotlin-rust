@@ -525,15 +525,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var showBusy by remember { mutableStateOf(false) }
     var showingPikaShelf by remember { mutableStateOf(false) }
     var showSubscriptionUpdates by remember { mutableStateOf(false) }
-    val subscriptionRevision = Subscriptions.revision
-    val unreadChapters = remember(account?.uid, subscriptionRevision) {
-        account?.uid?.let(Subscriptions::total) ?: 0
-    }
+    LaunchedEffect(account?.uid) { account?.uid?.let { Subscriptions.load(it) } }
+    val subscriptions = account?.uid?.let(Subscriptions::entries).orEmpty()
+    val unreadChapters = remember(subscriptions) { subscriptions.values.sumOf { it.count } }
 
     var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
     LaunchedEffect(tab, account?.uid, gateway) {
         val owner = account?.uid
-        if (tab == MainTab.Library && owner != null) Subscriptions.check(owner, gateway)
+        if (tab == MainTab.Library && owner != null) Subscriptions.check(owner, gateway, manual = false)
     }
     val checkIn = rememberDailyCheckIn(gateway, account.takeIf { loginStatus == LoginStatus.Authenticated },
         preferences, lifecycle, tab == MainTab.Settings)
@@ -742,7 +741,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             val pages = withContext(Dispatchers.IO) {
                 when (source) {
                     is ReadingSource.Online -> gateway.onlinePages(source.chapter, index.takeIf { refresh })
-                    is ReadingSource.Offline -> gateway.offlinePages(source.chapter)
+                    is ReadingSource.Offline -> gateway.offlinePages(source.chapter) { offlineStore.markCorrupt(source.entry.key) }
                 }.also { openedPages = it }
             }
             val image = try { pages.page(index, width) }
@@ -769,7 +768,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     suspend fun refreshReader(entry: ReadingEntry, index: Int, width: Int, anchor: ReaderAnchor) {
         val source = when (val old = entry.source) {
-            is ReadingSource.Online -> old.copy(chapter = gateway.chapter(old.album.id, old.chapterId))
+            is ReadingSource.Online -> old.copy(chapter = gateway.chapter(old.album.id, old.chapterId, refresh = true))
             is ReadingSource.Offline -> old.copy(chapter = withContext(Dispatchers.IO) { offlineStore.open(old.entry) })
         }
         val target = when {
@@ -847,8 +846,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     suspend fun openReadingPosition(saved: ReadingPosition, openedAlbum: Album? = null) {
         enterReader {
             val downloaded = withContext(Dispatchers.IO) {
-                offlineStore.list(account?.uid ?: 0L)
-                    .firstOrNull { it.key.album == saved.albumId && it.key.chapter == saved.chapterId && it.state == "ready" }
+                offlineStore.find(DownloadKey(account?.uid ?: 0L, saved.albumId, saved.chapterId))
+                    ?.takeIf { it.state == "ready" }
                     ?.let { ReadingSource.Offline(it, offlineStore.open(it)) }
             }
             val source = downloaded ?: ReadingSource.Online(openedAlbum ?: gateway.album(saved.albumId), saved.chapterId,
@@ -1222,13 +1221,22 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         is ReadingSource.Offline -> {
                             val (download, local) = source
                             val siblings by produceState(emptyList<DownloadEntry>(), download.key.account, download.key.album) {
-                                value = try {
-                                    withContext(Dispatchers.IO) {
-                                        offlineStore.list(download.key.account)
-                                            .filter { it.key.album == download.key.album && it.state == "ready" }
-                                    }
+                                val order = try {
+                                    progress.catalogs(download.key.account, download.key.album)[download.key.album]
+                                        .orEmpty().withIndex().associate { it.value to it.index }
                                 } catch (_: SQLiteException) {
-                                    emptyList()
+                                    emptyMap()
+                                }
+                                OfflineStore.changes.collect {
+                                    value = try {
+                                        withContext(Dispatchers.IO) {
+                                            offlineStore.list(download.key.account, download.key.album)
+                                                .filter { it.state == "ready" }
+                                                .sortedBy { order[it.key.chapter] ?: Int.MAX_VALUE }
+                                        }
+                                    } catch (_: SQLiteException) {
+                                        emptyList()
+                                    }
                                 }
                             }
                             val chapters = remember(siblings) { siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) } }

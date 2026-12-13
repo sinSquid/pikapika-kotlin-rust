@@ -12,22 +12,32 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun PikaSubscriptionIcon(album: Album, account: AccountSession?, enabled: Boolean) {
+internal fun PikaSubscriptionIcon(album: Album, account: AccountSession?, enabled: Boolean, toast: JasmineToastState) {
     val owner = account?.uid ?: return
-    val revision = Subscriptions.revision
-    val saved =
-        remember(album.id, owner, revision) {
-            Subscriptions.entries(owner).has(album.id.toString())
-        }
+    val scope = rememberCoroutineScope()
+    val saved = album.id in Subscriptions.entries(owner)
+    var pending by remember(owner, album.id) { mutableStateOf(false) }
+    val loaded = Subscriptions.loaded(owner)
     AlbumActionIcon(
         if (saved) JasmineGlyph.BellFilled else JasmineGlyph.Bell,
-        if (saved) "取消订阅" else "订阅作品",
-        enabled,
+        if (!loaded) "重试加载订阅" else if (saved) "取消订阅" else "订阅作品",
+        enabled && !pending,
         if (saved) LocalActionIconColors.current.favorite
         else androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
-        if (saved) Subscriptions.cancel(owner, setOf(album.id))
-        else Subscriptions.subscribe(owner, album)
+        pending = true
+        scope.launch {
+            try {
+                val success = when {
+                    !loaded -> Subscriptions.load(owner)
+                    saved -> Subscriptions.cancel(owner, setOf(album.id))
+                    else -> Subscriptions.subscribe(owner, album)
+                }
+                if (!success) toast.show("订阅操作失败，请重试", ToastTone.Failure)
+            } finally {
+                pending = false
+            }
+        }
     }
 }
 
@@ -96,24 +106,16 @@ internal fun SubscriptionUpdates(
     open: (Long) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val revision = Subscriptions.revision
-    val subscriptions = remember(owner, revision) { Subscriptions.entries(owner) }
-    val ids =
-        subscriptions
-            .keys()
-            .asSequence()
-            .map(String::toLong)
-            .toList()
-            .sortedWith(
-                compareByDescending<Long> {
-                        Subscriptions.unread(subscriptions.getJSONObject(it.toString())).size
-                    }
-                    .thenBy { subscriptions.getJSONObject(it.toString()).getString("title") }
-            )
+    val subscriptions = Subscriptions.entries(owner)
+    val ids = remember(subscriptions) {
+        subscriptions.values.sortedWith(compareByDescending<Subscriptions.Row> { it.count }.thenBy { it.title }).map { it.id }
+    }
     var managing by remember(owner) { mutableStateOf(false) }
     val selected = remember(owner) { mutableStateListOf<Long>() }
     var confirm by remember(owner) { mutableStateOf(false) }
     var busy by remember(owner) { mutableStateOf(false) }
+    var cancelling by remember(owner) { mutableStateOf(false) }
+    val loaded = Subscriptions.loaded(owner)
     LaunchedEffect(ids) { selected.retainAll(ids.toSet()) }
     Column(Modifier.fillMaxSize().padding(horizontal = jasmineGutter)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -140,13 +142,13 @@ internal fun SubscriptionUpdates(
                 }
             } else {
                 TextButton(
-                    enabled = !busy && ids.isNotEmpty(),
+                    enabled = !busy && (!loaded || ids.isNotEmpty()),
                     onClick = {
                         busy = true
                         scope.launch {
                             try {
                                 when (val failures = Subscriptions.check(owner, gateway)) {
-                                    null -> toast.show("正在检查更新")
+                                    null -> toast.show("订阅读取失败，请重试", ToastTone.Failure)
                                     0 -> toast.show("更新检查完成", ToastTone.Success)
                                     else -> toast.show("$failures 部作品检查失败", ToastTone.Failure)
                                 }
@@ -165,11 +167,11 @@ internal fun SubscriptionUpdates(
             Modifier.weight(1f),
             contentPadding = PaddingValues(bottom = bottomPadding + 8.dp),
         ) {
-            if (ids.isEmpty()) item { Text("暂无订阅，进入漫画详情点击铃铛添加") }
+            if (loaded && ids.isEmpty()) item { Text("暂无订阅，进入漫画详情点击铃铛添加") }
             items(ids.size, key = { ids[it] }) { index ->
                 val id = ids[index]
-                val item = subscriptions.getJSONObject(id.toString())
-                val count = Subscriptions.unread(item).size
+                val item = subscriptions.getValue(id)
+                val count = item.count
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     if (managing)
                         androidx.compose.material3.Checkbox(
@@ -177,7 +179,7 @@ internal fun SubscriptionUpdates(
                             { checked -> if (checked) selected.add(id) else selected.remove(id) },
                             modifier =
                                 Modifier.semantics {
-                                    contentDescription = "选择订阅 " + item.getString("title")
+                                    contentDescription = "选择订阅 " + item.title
                                 },
                         )
                     TextButton(
@@ -188,7 +190,7 @@ internal fun SubscriptionUpdates(
                         },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text(item.getString("title") + if (count > 0) " · 有 $count 章更新" else "")
+                        Text(item.title + if (count > 0) " · 有 $count 章更新" else "")
                     }
                 }
             }
@@ -197,14 +199,23 @@ internal fun SubscriptionUpdates(
     if (confirm)
         JasmineDialog(
             "取消选中的订阅？",
-            { confirm = false },
+            { if (!cancelling) confirm = false },
             actions = { dismiss ->
-                TextButton(onClick = dismiss) { Text("返回") }
+                TextButton(onClick = dismiss, enabled = !cancelling) { Text("返回") }
                 TextButton(
+                    enabled = !cancelling && selected.isNotEmpty(),
                     onClick = {
-                        Subscriptions.cancel(owner, selected.toSet())
-                        selected.clear()
-                        confirm = false
+                        val removed = selected.toSet()
+                        cancelling = true
+                        scope.launch {
+                            try {
+                                if (Subscriptions.cancel(owner, removed)) selected.clear()
+                                else toast.show("取消订阅失败，请重试", ToastTone.Failure)
+                                confirm = false
+                            } finally {
+                                cancelling = false
+                            }
+                        }
                     }
                 ) {
                     Text("取消订阅")

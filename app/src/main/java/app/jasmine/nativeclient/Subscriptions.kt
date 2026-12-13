@@ -1,127 +1,198 @@
 package app.jasmine.nativeclient
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.setValue
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.os.SystemClock
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import java.util.UUID
-import kotlinx.coroutines.CancellationException
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
-/** All mutations re-read the latest record, including checks that finish after user actions. */
 internal object Subscriptions {
-    var revision by mutableIntStateOf(0)
-        private set
-
-    private val checking = mutableSetOf<Long>()
-
-    fun entries(owner: Long): JSONObject = PikaApplication.shelf(owner, "subscriptions")
-
-    private fun write(owner: Long, data: JSONObject) {
-        PikaApplication.saveShelf(owner, "subscriptions", data)
-        revision++
-    }
-
-    @Synchronized
-    fun subscribe(owner: Long, album: Album) {
-        val data = entries(owner)
-        if (data.has(album.id.toString())) return
-        val ids = album.chapters.map { it.remoteId }.filter { it.isNotEmpty() }.toSet()
-        data.put(
-            album.id.toString(),
-            JSONObject()
-                .put("title", album.title)
-                .put("generation", UUID.randomUUID().toString())
-                .put("known", JSONArray(ids.toList()))
-                .put("read", JSONArray())
-                .put("unread", JSONArray()),
-        )
-        write(owner, data)
-    }
-
-    @Synchronized
-    fun cancel(owner: Long, ids: Set<Long>) {
-        val data = entries(owner)
-        ids.forEach { data.remove(it.toString()) }
-        write(owner, data)
-    }
-
-    fun unread(item: JSONObject): Set<String> = strings(item, "unread")
-
-    private fun strings(item: JSONObject, key: String): Set<String> {
-        val list = item.optJSONArray(key) ?: return emptySet()
-        return (0 until list.length()).map { list.getString(it) }.toSet()
-    }
-
-    @Synchronized
-    fun acknowledge(owner: Long, albumId: Long, remoteId: String) {
-        if (remoteId.isEmpty()) return
-        val data = entries(owner)
-        val item = data.optJSONObject(albumId.toString()) ?: return
-        val read = strings(item, "read") + remoteId
-        item.put("read", JSONArray(read.toList()))
-        item.put("unread", JSONArray((unread(item) - remoteId).toList()))
-        write(owner, data)
-    }
-
-    /** Snapshot generations also migrate the earlier timestamp-only subscription format. */
-    @Synchronized
-    fun begin(owner: Long): Map<Long, String> {
-        val data = entries(owner)
-        var changed = false
-        val result =
-            data.keys().asSequence().toList().associate { id ->
-                val item = data.getJSONObject(id)
-                if (!item.has("generation")) {
-                    item.put("generation", UUID.randomUUID().toString())
-                    changed = true
-                }
-                id.toLong() to item.getString("generation")
+    data class Row(val id: Long, val title: String, val generation: String, val count: Int)
+    private val database by lazy {
+        object : SQLiteOpenHelper(PikaApplication.instance, "subscriptions.db", null, 1) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE owners(owner INTEGER PRIMARY KEY)")
+                db.execSQL("""CREATE TABLE books(owner INTEGER, album INTEGER, title TEXT, generation TEXT,
+                    baseline INTEGER, PRIMARY KEY(owner,album))""")
+                db.execSQL("""CREATE TABLE chapters(owner INTEGER, album INTEGER, remote TEXT, known INTEGER,
+                    seen INTEGER, unread INTEGER, PRIMARY KEY(owner,album,remote))""")
             }
-        if (changed) write(owner, data)
-        return result
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }.writableDatabase
+    }
+    private val io = Dispatchers.IO.limitedParallelism(1)
+    private val rows = mutableStateMapOf<Long, SnapshotStateMap<Long, Row>>()
+    fun entries(owner: Long) = rows[owner]?.toMap().orEmpty()
+    fun loaded(owner: Long) = owner in rows
+
+    private fun migrate(db: SQLiteDatabase, owner: Long) {
+        if (db.rawQuery("SELECT 1 FROM owners WHERE owner=?", arrayOf(owner.toString())).use { it.moveToFirst() }) return
+        val data = PikaApplication.shelf(owner, "subscriptions")
+        for (key in data.keys()) {
+            val book = data.getJSONObject(key)
+            fun ids(field: String): Set<String> {
+                val array = book.optJSONArray(field) ?: return emptySet()
+                return (0 until array.length()).map { array.getString(it) }.toSet()
+            }
+            val known = ids("known")
+            val seen = ids("read")
+            val unread = ids("unread")
+            db.execSQL("INSERT INTO books VALUES(?,?,?,?,?)", arrayOf(owner, key.toLong(), book.optString("title"),
+                book.optString("generation", UUID.randomUUID().toString()), if (book.has("known")) 1 else 0))
+            for (id in known + seen + unread) {
+                db.execSQL("INSERT INTO chapters VALUES(?,?,?,?,?,?)", arrayOf(owner, key.toLong(), id,
+                    if (id in known) 1 else 0, if (id in seen) 1 else 0, if (id in unread && id !in seen) 1 else 0))
+            }
+        }
+        db.execSQL("INSERT INTO owners VALUES(?)", arrayOf(owner))
     }
 
-    @Synchronized
-    fun merge(owner: Long, album: Album, generation: String) {
-        val data = entries(owner)
-        val item = data.optJSONObject(album.id.toString()) ?: return
-        if (item.optString("generation") != generation) return
-        val now = album.chapters.map { it.remoteId }.filter { it.isNotEmpty() }.toSet()
-        // Missing remote identifiers cannot establish a reliable baseline.
-        if (now.size != album.chapters.size) return
-        val newIds = if (item.has("known")) now - strings(item, "known") else emptySet()
-        val unread = ((unread(item) + newIds) intersect now) - strings(item, "read")
-        item
-            .put("title", album.title)
-            .put("known", JSONArray(now.toList()))
-            .put("unread", JSONArray(unread.toList()))
-        item.remove("updated")
-        write(owner, data)
-    }
-
-    suspend fun check(owner: Long, gateway: ReaderGateway): Int? {
-        if (!checking.add(owner)) return null
-        var failed = 0
+    private suspend fun update(owner: Long, ids: Set<Long>?, change: SQLiteDatabase.() -> Unit): Boolean = withContext(io) {
+        val reload = if (loaded(owner)) ids else null
+        if (ids == null && loaded(owner)) return@withContext true
+        val current = mutableMapOf<Long, Row>()
         try {
-            val snapshot = begin(owner)
-            for ((id, generation) in snapshot) {
-                try {
-                    merge(owner, gateway.album(id), generation)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    failed++
-                }
+            val db = database
+            db.beginTransaction()
+            try {
+                if (reload == null) migrate(db, owner)
+                db.change()
+                if (reload == null) db.queryRows(owner, null, current)
+                else reload.forEach { db.queryRows(owner, it, current) }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            return failed
-        } finally {
-            checking.remove(owner)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Subscriptions", "Subscription transaction failed", e)
+            return@withContext false
+        }
+        Snapshot.withMutableSnapshot {
+            val items = rows.getOrPut(owner) { mutableStateMapOf() }
+            reload?.forEach { if (it !in current) items.remove(it) }
+            items.putAll(current)
+        }
+        true
+    }
+
+    private fun SQLiteDatabase.queryRows(owner: Long, album: Long?, current: MutableMap<Long, Row>) {
+        val filter = if (album == null) "" else " AND b.album=?"
+        val args = listOfNotNull(owner, album).map { it.toString() }.toTypedArray()
+        rawQuery("""SELECT b.album,b.title,b.generation,coalesce(sum(c.unread),0)
+            FROM books b LEFT JOIN chapters c ON b.owner=c.owner AND b.album=c.album
+            WHERE b.owner=?$filter GROUP BY b.album""", args).use {
+            while (it.moveToNext()) current[it.getLong(0)] = Row(it.getLong(0), it.getString(1), it.getString(2), it.getInt(3))
         }
     }
 
-    fun total(owner: Long): Int {
-        val data = entries(owner)
-        return data.keys().asSequence().sumOf { unread(data.getJSONObject(it)).size }
+    suspend fun load(owner: Long): Boolean = loaded(owner) || update(owner, null) {}
+
+    suspend fun subscribe(owner: Long, album: Album) = update(owner, setOf(album.id)) {
+        val token = UUID.randomUUID().toString()
+        val valid = album.chapters.isNotEmpty() && album.chapters.all { it.remoteId.isNotBlank() }
+        execSQL("INSERT OR IGNORE INTO books VALUES(?,?,?,?,?)", arrayOf(owner, album.id, album.title, token, if (valid) 1 else 0))
+        if (generation(owner, album.id) != token) return@update
+        for (chapter in album.chapters) if (chapter.remoteId.isNotBlank()) {
+            execSQL("INSERT OR IGNORE INTO chapters VALUES(?,?,?,1,0,0)", arrayOf(owner, album.id, chapter.remoteId))
+        }
+    }
+
+    suspend fun cancel(owner: Long, ids: Set<Long>) = update(owner, ids) {
+        for (id in ids) {
+            val args = arrayOf(owner.toString(), id.toString())
+            delete("chapters", "owner=? AND album=?", args)
+            delete("books", "owner=? AND album=?", args)
+        }
+    }
+
+    suspend fun acknowledge(owner: Long, albumId: Long, remoteId: String) {
+        if (remoteId.isBlank() || (loaded(owner) && albumId !in entries(owner))) return
+        update(owner, setOf(albumId)) {
+            if (generation(owner, albumId) == null) return@update
+            execSQL("INSERT OR REPLACE INTO chapters VALUES(?,?,?,1,1,0)", arrayOf(owner, albumId, remoteId))
+        }
+    }
+
+    private fun SQLiteDatabase.generation(owner: Long, id: Long) =
+        rawQuery("SELECT generation FROM books WHERE owner=? AND album=?", arrayOf(owner.toString(), id.toString()))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+
+    private suspend fun merge(owner: Long, album: Album, expected: String) = update(owner, setOf(album.id)) {
+        if (generation(owner, album.id) != expected) return@update
+        val ids = album.chapters.map { it.remoteId }.toSet()
+        require(ids.isNotEmpty() && ids.none { it.isBlank() } && ids.size == album.chapters.size)
+        val args = arrayOf(owner.toString(), album.id.toString())
+        val baseline = rawQuery("SELECT baseline FROM books WHERE owner=? AND album=?", args).use {
+            it.moveToFirst() && it.getInt(0) == 1
+        }
+        val known = mutableSetOf<String>()
+        rawQuery("SELECT remote FROM chapters WHERE owner=? AND album=? AND known=1", args).use {
+            while (it.moveToNext()) known.add(it.getString(0))
+        }
+        for (remote in known - ids) {
+            execSQL("UPDATE chapters SET known=0,unread=0 WHERE owner=? AND album=? AND remote=?", arrayOf(owner, album.id, remote))
+        }
+        for (remote in ids - known) {
+            val key = arrayOf(owner, album.id, remote)
+            execSQL("INSERT OR IGNORE INTO chapters VALUES(?,?,?,0,0,0)", key)
+            execSQL("UPDATE chapters SET known=1,unread=CASE WHEN seen=1 THEN 0 ELSE ? END WHERE owner=? AND album=? AND remote=?",
+                arrayOf(if (baseline) 1 else 0, owner, album.id, remote))
+        }
+        execSQL("UPDATE books SET title=?,baseline=1 WHERE owner=? AND album=?", arrayOf(album.title, owner, album.id))
+    }
+
+    private val running = mutableMapOf<Pair<Long, String>, Deferred<Int>>()
+    private val lastCheck = mutableMapOf<Pair<Long, String>, Long>()
+    private val slots = Semaphore(2)
+
+    suspend fun check(owner: Long, gateway: ReaderGateway, manual: Boolean = true): Int? = withContext(Dispatchers.Main.immediate) {
+        if (!load(owner)) return@withContext null
+        val key = owner to gateway.routeKey
+        running[key]?.let { active ->
+            try {
+                return@withContext active.await()
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (running[key] === active) running.remove(key)
+            }
+        }
+        val last = lastCheck[key]
+        if (!manual && last != null && SystemClock.elapsedRealtime() - last < 30 * 60_000L) return@withContext 0
+        val pending = entries(owner).values.iterator()
+        if (!pending.hasNext()) return@withContext 0
+        val job = async(start = CoroutineStart.LAZY) {
+            List(2) {
+                async {
+                    var failures = 0
+                    while (pending.hasNext()) {
+                        val row = pending.next()
+                        slots.withPermit {
+                            if (entries(owner)[row.id]?.generation != row.generation) return@withPermit
+                            try {
+                                if (!merge(owner, gateway.album(row.id, refresh = true), row.generation)) failures++
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                failures++
+                            }
+                        }
+                    }
+                    failures
+                }
+            }.awaitAll().sum()
+        }
+        running[key] = job
+        try {
+            job.await().also { if (it == 0) lastCheck[key] = SystemClock.elapsedRealtime() }
+        } finally {
+            if (running[key] === job) running.remove(key)
+        }
     }
 }

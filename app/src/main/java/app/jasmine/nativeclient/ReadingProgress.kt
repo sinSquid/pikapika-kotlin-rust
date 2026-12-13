@@ -66,9 +66,11 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         changes.update { it + 1 }
     }
 
-    suspend fun catalogs(account: Long?): Map<Long, List<Long>> = withContext(Dispatchers.IO) {
-        readableDatabase.rawQuery("SELECT album,chapter FROM chapter_catalog WHERE account=? ORDER BY rowid",
-            arrayOf((account ?: 0L).toString())).use { c ->
+    suspend fun catalogs(account: Long?, album: Long? = null): Map<Long, List<Long>> = withContext(Dispatchers.IO) {
+        val filter = if (album == null) "" else " AND album=?"
+        val args = listOfNotNull(account ?: 0L, album).map { it.toString() }.toTypedArray()
+        readableDatabase.rawQuery("SELECT album,chapter FROM chapter_catalog WHERE account=?$filter ORDER BY rowid",
+            args).use { c ->
             val result = mutableMapOf<Long, MutableList<Long>>()
             while (c.moveToNext()) result.getOrPut(c.getLong(0)) { mutableListOf() }.add(c.getLong(1))
             result
