@@ -96,7 +96,7 @@ import kotlin.random.Random
 import org.json.JSONObject
 import androidx.compose.runtime.LaunchedEffect
 
-internal data class CatalogItem(val id: Long, val title: String, val author: String, val updated: Long? = null)
+internal data class CatalogItem(val id: Long, val title: String, val author: String, val updated: Long? = null, val published: String? = null)
 internal data class CatalogPage(val items: List<CatalogItem>, val total: Long?, val folders: List<Pair<Long, String>>)
 internal data class CatalogDirectory(
     val categories: List<Pair<String, String>>,
@@ -174,7 +174,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
 
     fun refreshDirectory() {
         if (directoryLoading) return
-        if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 5 * 60_000L } == true) return
+        if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 86_400_000L } == true) return
         directoryLoading = true
         directoryFailed = false
         scope.launch {
@@ -182,7 +182,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 if (directory == null) gateway.cachedDirectory()?.let { (savedAt, cached) ->
                     applyDirectory(cached)
                     val age = System.currentTimeMillis() - savedAt
-                    if (age in 0 until 300_000L) {
+                    if (age in 0 until 86_400_000L) {
                         directoryLoadedAt = SystemClock.elapsedRealtime() - age
                         return@launch
                     }
@@ -314,6 +314,20 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 hasMore = result.items.isNotEmpty() && hasNewItems &&
                     (result.total == null || received < result.total)
                 page++
+                if (request is CatalogQuery.Browse || request is CatalogQuery.Search) scope.launch refresh@ {
+                    val fresh = gateway.refreshedList(request, requestedPage) ?: return@refresh
+                    if (requestGeneration != generation || fresh.items.isEmpty()) return@refresh
+                    if (requestedPage == 1 && page == 2 && !loading && gridState.firstVisibleItemIndex == 0) {
+                        loadedIds.clear()
+                        loadedItems.clear()
+                        loadedItems.addAll(fresh.items.filter { loadedIds.add(it.id) })
+                        received = fresh.items.size.toLong()
+                        hasMore = fresh.total == null || received < fresh.total
+                    } else {
+                        val updates = fresh.items.associateBy { it.id }
+                        loadedItems.indices.forEach { i -> updates[loadedItems[i].id]?.let { loadedItems[i] = it } }
+                    }
+                }
                 nextScrollFetchAt = 0L
                 if (requestedPage == 1 && request is CatalogQuery.Search) onSearch(request)
             } catch (canceled: CancellationException) {
@@ -522,16 +536,16 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     }
     if (onSearch != null && favorites == null) {
         val colors = MaterialTheme.colorScheme
-        val dark = colors.surface.luminance() < 0.5f
+        val glassColors = LocalJasmineColors.current.glass
         val scrollingUnderHeader = state.gridState.canScrollBackward
         SubcomposeLayout(layout.fillMaxSize()) { constraints ->
             val header = subcompose("header") {
-                val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
+                val tint = if (canBlurBackdrop) colors.surface.copy(alpha = glassColors.headerAlpha) else colors.surface
                 val statusGlass = Modifier.drawWithCache {
                     val statusBottom = statusBarInset.toPx().coerceAtMost(size.height)
                     val fadeBottom = (statusBottom + 8.dp.toPx()).coerceAtMost(size.height)
                     val statusTint = if (scrollingUnderHeader) {
-                        colors.background.copy(alpha = if (dark) 0.80f else 0.76f)
+                        colors.background.copy(alpha = glassColors.headerAlpha)
                     } else {
                         colors.background
                     }
@@ -737,7 +751,7 @@ internal fun CatalogGrid(
                         returnedImage = returned?.images?.get(item.id), onImage = onImage,
                     )
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
-                        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.16f)),
+                        Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
                             JasmineLoadingDots("正在打开${item.title}", 24.dp, delayMillis = 0)
                         }

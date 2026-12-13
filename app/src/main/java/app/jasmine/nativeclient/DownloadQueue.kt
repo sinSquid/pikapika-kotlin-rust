@@ -47,9 +47,9 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
     val paused = tasks.filter { it.state == "paused" }
     val colors = MaterialTheme.colorScheme
     val palette = LocalActionIconColors.current
-    val dark = colors.surface.luminance() < 0.5f
-    val pauseColor = if (dark) Color(0xFFA3B6CC) else Color(0xFF536B85)
-    val retryColor = if (dark) Color(0xFFFFBA75) else Color(0xFFA04D19)
+    val status = LocalJasmineColors.current.status
+    val pauseColor = status.paused
+    val retryColor = status.retry
     val pauseAll = active.isNotEmpty()
     JasmineModal(onDismissRequest = close,
         layout = ModalLayout(width = ModalSize.Fraction(.85f), height = ModalSize.Fixed(580.dp), maxHeight = null,

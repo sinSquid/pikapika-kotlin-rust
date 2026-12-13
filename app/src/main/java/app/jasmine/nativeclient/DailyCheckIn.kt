@@ -138,7 +138,7 @@ internal fun rememberDailyCheckIn(
     lifecycle: Lifecycle,
     settingsVisible: Boolean,
 ): DailyCheckIn {
-    val scope = rememberCoroutineScope()
+    val scope = androidx.compose.runtime.key(gateway, account, lifecycle) { rememberCoroutineScope() }
     val state = remember(gateway, account, lifecycle) { DailyCheckIn(gateway, account, preferences, lifecycle, scope) }
     var resumed by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     DisposableEffect(lifecycle) {

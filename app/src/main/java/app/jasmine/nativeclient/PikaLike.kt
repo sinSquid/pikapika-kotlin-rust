@@ -19,25 +19,14 @@ internal fun PikaLike(
     var uncertain by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     suspend fun refresh() {
-        val current = gateway.album(album.id)
+        val current = gateway.album(album.id, refresh = true)
         check(current.liked != null) { "点赞状态不可用" }
         liked = current.liked
         uncertain = false
         synchronized(current.liked, current.likesCount)
     }
-    LaunchedEffect(gateway, album.id) {
-        busy = true
-        liked = null
-        try {
-            refresh()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            uncertain = true
-            toast.show("点赞状态读取失败，请重试", ToastTone.Failure)
-        } finally {
-            busy = false
-        }
+    LaunchedEffect(gateway, album.id, album.liked) {
+        if (!busy) uncertain = album.liked == null
     }
     AlbumActionIcon(
         icon = if (liked == true) JasmineGlyph.LikeFilled else JasmineGlyph.Like,

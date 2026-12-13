@@ -327,6 +327,7 @@ mod tests {
             let api = Api {
                 images: client.clone(),
                 client,
+                deadline: None,
                 token: HeaderValue::from_static("fixture"),
                 test_origin: Some(Url::parse(&format!("http://{addr}/")).unwrap()),
             };

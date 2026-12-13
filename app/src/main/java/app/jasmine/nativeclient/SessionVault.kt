@@ -94,4 +94,6 @@ internal object SessionVault {
         }
         accepted.forEach { writers[it] = request.order }
     }
+
+    @Synchronized fun isCurrentOwner(owner: AccountSession) = active === owner
 }

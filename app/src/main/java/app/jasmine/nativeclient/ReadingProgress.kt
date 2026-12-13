@@ -19,7 +19,7 @@ internal data class SeenAlbum(val id: Long, val title: String)
 internal data class SearchEntry(val query: String, val field: Int, val order: String)
 internal data class HistorySnapshot(val albums: List<SeenAlbum>, val searches: List<SearchEntry>, val positions: List<ReadingPosition>)
 
-internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_reading.db", null, 3) {
+internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_reading.db", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE reading_progress (
@@ -39,6 +39,13 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createHistory(db)
         if (oldVersion < 3) createChapterRecords(db)
+        if (oldVersion == 3) {
+            db.execSQL("ALTER TABLE chapter_catalog ADD COLUMN position INTEGER")
+            // Legacy IDs equal order + 1, except for albums with remapped chapters.
+            db.execSQL("""UPDATE chapter_catalog SET position=chapter WHERE NOT EXISTS (
+                SELECT 1 FROM chapter_catalog c WHERE c.account=chapter_catalog.account
+                AND c.album=chapter_catalog.album AND c.chapter>4294967296)""")
+        }
     }
 
     companion object { val changes = kotlinx.coroutines.flow.MutableStateFlow(0L) }
@@ -48,7 +55,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             chapter INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,
             updated INTEGER NOT NULL, PRIMARY KEY(account,album,chapter))""")
         db.execSQL("""CREATE TABLE chapter_catalog(account INTEGER NOT NULL, album INTEGER NOT NULL,
-            chapter INTEGER NOT NULL, PRIMARY KEY(account,album,chapter))""")
+            chapter INTEGER NOT NULL, position INTEGER, PRIMARY KEY(account,album,chapter))""")
         db.execSQL("""CREATE TABLE bookmarks(account INTEGER NOT NULL, album INTEGER NOT NULL,
             chapter INTEGER NOT NULL, page INTEGER NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL, preview_path TEXT,
             PRIMARY KEY(account,album,chapter,page))""")
@@ -59,8 +66,8 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         db.beginTransaction()
         try {
             db.delete("chapter_catalog", "account=? AND album=?", arrayOf((account ?: 0L).toString(), album.id.toString()))
-            for (chapter in album.chapters) db.execSQL("INSERT INTO chapter_catalog VALUES(?,?,?)",
-                arrayOf(account ?: 0L, album.id, chapter.id))
+            for ((position, chapter) in album.chapters.withIndex()) db.execSQL("INSERT INTO chapter_catalog VALUES(?,?,?,?)",
+                arrayOf(account ?: 0L, album.id, chapter.id, position))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         changes.update { it + 1 }
@@ -69,7 +76,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
     suspend fun catalogs(account: Long?, album: Long? = null): Map<Long, List<Long>> = withContext(Dispatchers.IO) {
         val filter = if (album == null) "" else " AND album=?"
         val args = listOfNotNull(account ?: 0L, album).map { it.toString() }.toTypedArray()
-        readableDatabase.rawQuery("SELECT album,chapter FROM chapter_catalog WHERE account=?$filter ORDER BY rowid",
+        readableDatabase.rawQuery("SELECT album,chapter FROM chapter_catalog WHERE account=?$filter ORDER BY album,position,rowid",
             args).use { c ->
             val result = mutableMapOf<Long, MutableList<Long>>()
             while (c.moveToNext()) result.getOrPut(c.getLong(0)) { mutableListOf() }.add(c.getLong(1))

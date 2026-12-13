@@ -150,6 +150,7 @@ internal fun DiscoverFilterMenu(
 ) {
     JasmineSelect(
         options, selected, expanded = expanded,
+        spacing = JasmineSelectSpacing.Dense,
         onExpandedChange = { if (it) onOpen() else onDismiss() },
         anchor = { current, enabled, open ->
             DiscoverControlIcon(icon, "$label，$current", active = expanded, enabled = enabled, onClick = open)
@@ -212,7 +213,8 @@ private fun DiscoverWeeklySelect(label: String, options: List<Pair<String, Strin
     ) {
         Text(label, Modifier.width(48.dp), style = MaterialTheme.typography.labelLarge)
         BoxWithConstraints(Modifier.weight(1f)) {
-            JasmineSelect(options, selected, width = maxWidth, onSelect = onSelect, anchor = { current, enabled, open ->
+            JasmineSelect(options, selected, width = maxWidth, spacing = JasmineSelectSpacing.Dense,
+                onSelect = onSelect, anchor = { current, enabled, open ->
                 OutlinedButton(
                     onClick = open,
                     enabled = enabled,

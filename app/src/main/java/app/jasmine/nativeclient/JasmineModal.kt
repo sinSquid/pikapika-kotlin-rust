@@ -218,7 +218,7 @@ internal fun JasmineModal(
         backdrop?.add(key, glass.blurRadius)
         onDispose { backdrop?.remove(key) }
     }
-    val scrim = (glass.scrimOpacity ?: if (colors.background.luminance() < 0.5f) 0.24f else 0.14f).coerceIn(0f, 1f)
+    val scrim = (glass.scrimOpacity ?: LocalJasmineColors.current.glass.scrimAlpha).coerceIn(0f, 1f)
     val panel: @Composable (Modifier) -> Unit = { modifier ->
         JasmineModalSurface(modifier, layout, glass, scrollBody, contentSpacing, requestClose, header, footer, overlay, content)
     }
@@ -229,7 +229,7 @@ internal fun JasmineModal(
             sheetMaxWidth = Dp.Unspecified,
             shape = RectangleShape,
             containerColor = Color.Transparent,
-            scrimColor = Color.Black.copy(alpha = scrim),
+            scrimColor = FixedColors.black.copy(alpha = scrim),
             dragHandle = null,
             sheetGesturesEnabled = dismissEnabled,
             contentWindowInsets = {
@@ -254,7 +254,7 @@ internal fun JasmineModal(
             val description = if (dismissLabel != null) Modifier.semantics { contentDescription = dismissLabel }
                 else Modifier.clearAndSetSemantics {}
             Box(
-                Modifier.matchParentSize().background(Color.Black.copy(alpha = alpha))
+                Modifier.matchParentSize().background(FixedColors.black.copy(alpha = alpha))
                     .clickable(interactionSource = null, indication = null,
                         enabled = inWindow || dismissOnScrim && dismissEnabled,
                         onClick = { if (dismissOnScrim) requestClose() })

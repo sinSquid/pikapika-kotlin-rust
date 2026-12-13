@@ -356,7 +356,7 @@ internal fun OfflineShelf(
                     }, contentAlignment = Alignment.TopCenter) {
                         JasmineIcon(icon, Modifier.size(18.dp), color = when (chapter.state) {
                             "ready" -> iconColors.read
-                            "failed" -> androidx.compose.ui.graphics.Color(0xFFBE672D)
+                            "failed" -> LocalJasmineColors.current.status.downloadFailed
                             else -> colors.onSurfaceVariant
                         })
                         if (chapter.state == "running" && chapter.total > 0) LinearProgressIndicator(

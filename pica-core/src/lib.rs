@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("request deadline exceeded")]
+    Deadline,
     #[error("secure randomness unavailable for request nonce")]
     RandomSource,
     #[error("transport error: {0}")]
@@ -33,6 +35,7 @@ pub struct Api {
     client: Client,
     images: Client,
     token: HeaderValue,
+    deadline: Option<std::time::Instant>,
 }
 #[derive(Deserialize)]
 struct Envelope {
@@ -83,9 +86,14 @@ impl Api {
                 .retry(reqwest::retry::never())
                 .build()?,
             images: images.build()?,
+            deadline: None,
             token: HeaderValue::from_static(""),
         })
     }
+    pub fn set_budget(&mut self, milliseconds: u64) {
+        self.deadline = Some(std::time::Instant::now() + Duration::from_millis(milliseconds.clamp(1, 30_000)));
+    }
+
     pub fn restore_session(&mut self, token: &str) -> Result<()> {
         if token.trim().is_empty() {
             return Err(Error::Invalid("token"));
@@ -140,6 +148,13 @@ impl Api {
             .header("image-quality", quality.code());
         if let Some(v) = body {
             req = req.body(v.to_string());
+        }
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Deadline);
+            }
+            req = req.timeout(remaining);
         }
         let rsp = req.send()?;
         let status = rsp.status();
@@ -420,6 +435,7 @@ mod tests {
             let api = Api {
                 images: client.clone(),
                 client,
+                deadline: None,
                 token: HeaderValue::from_static(""),
                 test_origin: Some(Url::parse(&format!("http://{address}/")).unwrap()),
             };

@@ -190,6 +190,7 @@ internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineSco
     suspend fun measure(base: NetworkSettings, route: NetworkRoute, host: String): RouteMeasurement? = permits.withPermit {
         try {
             val data = probe(base.withOrigin(route, host), route)
+            if (route == NetworkRoute.Api) ApiRoutes.record(host, "probe", true, data.getLong("milliseconds"), data.getLong("first_byte_ms"))
             RouteMeasurement(data.getLong("milliseconds"), data.getLong("first_byte_ms"), data.getLong("transfer_ms"))
         } catch (e: CancellationException) { throw e }
         catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1, 0, 0) else null }

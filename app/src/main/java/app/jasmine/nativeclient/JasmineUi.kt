@@ -43,9 +43,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -55,7 +52,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,12 +75,11 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -119,91 +114,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-private val daylight = lightColorScheme(
-    primary = Color(0xFF31577C), onPrimary = Color.White,
-    primaryContainer = Color(0xFFE7EEF6), onPrimaryContainer = Color(0xFF172C42),
-    secondary = Color(0xFF4D5F75), secondaryContainer = Color(0xFFE7EDF4),
-    onSecondaryContainer = Color(0xFF26364D),
-    background = Color(0xFFF8FAFD), onBackground = Color(0xFF172439),
-    surface = Color(0xFFFCFDFF), onSurface = Color(0xFF172439),
-    surfaceVariant = Color(0xFFE9EDF5), onSurfaceVariant = Color(0xFF465973),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFF5F7FB),
-    surfaceContainer = Color(0xFFEEF2F8), surfaceContainerHigh = Color(0xFFE9EDF5),
-    surfaceContainerHighest = Color(0xFFE3E9F3), outline = Color(0xFF697B94),
-    outlineVariant = Color(0xFFD9E2EE),
-)
-
-private val night = darkColorScheme(
-    primary = Color(0xFFAAC8E8), onPrimary = Color(0xFF142D46),
-    primaryContainer = Color(0xFF20364C), onPrimaryContainer = Color(0xFFEAF0FF),
-    secondary = Color(0xFFAAB9D2), secondaryContainer = Color(0xFF243449),
-    onSecondaryContainer = Color(0xFFDCE7FA),
-    background = Color(0xFF0B1220), onBackground = Color(0xFFEAF0FF),
-    surface = Color(0xFF142035), onSurface = Color(0xFFEAF0FF),
-    surfaceVariant = Color(0xFF25354D), onSurfaceVariant = Color(0xFFAAB9D2),
-    surfaceContainerLowest = Color(0xFF0E1728), surfaceContainerLow = Color(0xFF111B2C),
-    surfaceContainer = Color(0xFF172338), surfaceContainerHigh = Color(0xFF1C2A40),
-    surfaceContainerHighest = Color(0xFF25354D), outline = Color(0xFF8799B6),
-    outlineVariant = Color(0xFF344761),
-)
-
 internal val jasmineGutter = 18.dp
-
-private val jasmineTypography = Typography().let { type ->
-    type.copy(
-        headlineLarge = type.headlineLarge.copy(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.SemiBold),
-        headlineSmall = type.headlineSmall.copy(fontSize = 24.sp, lineHeight = 31.sp, fontWeight = FontWeight.SemiBold),
-        titleLarge = type.titleLarge.copy(fontSize = 21.sp, lineHeight = 28.sp, fontWeight = FontWeight.SemiBold),
-        titleMedium = type.titleMedium.copy(fontWeight = FontWeight.Medium),
-    )
-}
-
-internal data class ActionIconColors(
-    val delete: Color, val read: Color, val download: Color, val favorite: Color,
-    val continueRead: Color, val moveFavorite: Color, val downloadBatch: Color,
-)
-
-private val lightActionIcons = ActionIconColors(
-    delete = Color(0xFFA45E60), read = Color(0xFF4E7464),
-    download = Color(0xFF567298), favorite = Color(0xFFE5484D),
-    continueRead = Color(0xFF397C70), moveFavorite = Color(0xFF78679E), downloadBatch = Color(0xFF437F8C),
-)
-private val darkActionIcons = ActionIconColors(
-    delete = Color(0xFFFFADB2), read = Color(0xFF8AD7B4),
-    download = Color(0xFFAAC7FF), favorite = Color(0xFFF6A8CA),
-    continueRead = Color(0xFF81D7C0), moveFavorite = Color(0xFFC9B7EF), downloadBatch = Color(0xFF8BCFDD),
-)
-internal val LocalActionIconColors = staticCompositionLocalOf { lightActionIcons }
-
-private val LocalBookCoverPlaceholder = staticCompositionLocalOf<Lazy<ImageBitmap>> {
-    error("BookCover requires JasmineTheme")
-}
-
-@Composable
-internal fun JasmineTheme(dark: Boolean, content: @Composable () -> Unit) {
-    val modalBackdrop = LocalJasmineModalBackdrop.current ?: remember { JasmineModalBackdrop() }
-    val resources = LocalContext.current.resources
-    val lightCover = remember(resources) {
-        lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_light) }
-    }
-    val darkCover = remember(resources) {
-        lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_dark) }
-    }
-    CompositionLocalProvider(
-        LocalActionIconColors provides if (dark) darkActionIcons else lightActionIcons,
-        LocalBookCoverPlaceholder provides if (dark) darkCover else lightCover,
-        LocalJasmineModalBackdrop provides modalBackdrop,
-    ) {
-        MaterialTheme(colorScheme = if (dark) night else daylight, typography = jasmineTypography, content = content)
-    }
-}
 
 internal val canBlurBackdrop: Boolean
     get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
 @Composable
-internal fun jasmineTextFieldColors() = MaterialTheme.colorScheme.let { colors ->
-    val fill = if (colors.surface.luminance() < 0.5f) colors.surfaceContainerHigh else colors.surfaceContainerLowest
+internal fun jasmineTextFieldColors() = LocalJasmineColors.current.glass.panel.let { fill ->
     OutlinedTextFieldDefaults.colors(
         focusedContainerColor = fill,
         unfocusedContainerColor = fill,
@@ -214,21 +131,26 @@ internal fun jasmineTextFieldColors() = MaterialTheme.colorScheme.let { colors -
 
 @Composable
 internal fun SettingsGlassButton(label: String, busy: Boolean, waiting: String, enabled: Boolean,
-    modifier: Modifier = Modifier, onClick: () -> Unit) {
+    modifier: Modifier = Modifier, accented: Boolean = false, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(if (accented) 8.dp else 10.dp)
     val muted = !enabled && !busy
-    val start = if (muted) Color(0xFFDADCE3) else Color(0xFFF0EDFF)
-    val end = if (muted) Color(0xFFD9DEDD) else Color(0xFFDDF3ED)
+    val palette = LocalJasmineColors.current.gradient
+    val (start, end) = if (accented) palette.primary else if (muted) palette.muted else palette.secondary
+    val opacity = if (!accented) 0.65f else if (muted) 0.55f else 0.9f
     Box(modifier.heightIn(min = 48.dp).clickable(interactionSource = interaction, indication = null,
         enabled = enabled && !busy, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+        Box(Modifier.fillMaxWidth().heightIn(min = if (accented) 44.dp else 40.dp)
             .background(Brush.horizontalGradient(listOf(start, end).map {
-                lerp(it, Color(0xFF64748B), if (pressed) 0.16f else 0f).copy(alpha = 0.65f)
-            }), shape).border(1.dp, Color(0xFFB9C9D5).copy(alpha = 0.60f), shape)
+                lerp(it, palette.press, if (accented && muted) 0.45f else if (pressed) 0.16f else 0f).copy(alpha = opacity)
+            }), shape).then(if (accented) Modifier else Modifier.border(1.dp, palette.border, shape))
             .padding(horizontal = 8.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
-            CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Color(0xFF293957)) {
+            if (accented) {
+                JasmineWaitingContent(busy, waiting) {
+                    Text(label, color = palette.primaryText, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                }
+            } else CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides palette.secondaryText) {
                 JasmineActionLabel(label, busy, waiting)
             }
         }
@@ -254,10 +176,10 @@ internal fun JasmineGlass(
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val dark = colors.surface.luminance() < 0.5f
-    val center = fillOpacity ?: if (dialog && dark) 0.88f else 0.90f
+    val glass = LocalJasmineColors.current.glass
+    val center = fillOpacity ?: if (dialog) glass.dialogAlpha else 0.90f
     val edge = if (dialog && fillOpacity == null) 0.75f else center
-    val highlight = if (dark) colors.outlineVariant else Color.White
+    val highlight = glass.highlight
     val drawGlass = dialog || canBlurBackdrop || gradientEnd != null || fillOpacity != null
     Surface(
         modifier = modifier,
@@ -309,7 +231,7 @@ internal fun JasminePageLoading(modifier: Modifier = Modifier) {
 internal fun JasmineLoadingOverlay(modifier: Modifier = Modifier) {
     Box(
         modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.12f))
+            .background(FixedColors.black.copy(alpha = 0.12f))
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -328,18 +250,18 @@ internal fun JasmineLoadingOverlay(modifier: Modifier = Modifier) {
 }
 
 internal enum class JasmineGlyph {
-    Clock, Lock, Warning, Pause, ClearGroup,
+    Clock, Lock, Eye, EyeOff, Warning, Pause, ClearGroup,
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Bookmark, BookmarkFilled, Download, DownloadBatch, ChapterList, Info,
     FolderManage, FolderMove, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
-    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning, CategoryGrid, Bell, BellFilled, Like, LikeFilled,
+    CalendarTime, SortOrder, Star, StarFilled, Photo, Refresh, Check, ReadBeginning, CategoryGrid, Bell, BellFilled, Like, LikeFilled,
 }
 
-internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
-    Discover("发现", JasmineGlyph.Discover, Color(0xFF3458B5), Color(0xFFA0B8FF)),
-    Library("书架", JasmineGlyph.Library, Color(0xFF2F6655), Color(0xFF88CAB2)),
-    History("历史", JasmineGlyph.History, Color(0xFFA25345), Color(0xFFEEA28F)),
-    Settings("设置", JasmineGlyph.Settings, Color(0xFF694D80), Color(0xFFC8ADE2)),
+internal enum class MainTab(val label: String, val icon: JasmineGlyph) {
+    Discover("发现", JasmineGlyph.Discover),
+    Library("书架", JasmineGlyph.Library),
+    History("历史", JasmineGlyph.History),
+    Settings("设置", JasmineGlyph.Settings),
 }
 
 @Composable
@@ -388,7 +310,12 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(18f to 5f, 18f to 19f)
                 shape(14.5f to 15.5f, 18f to 19f, 21.5f to 15.5f)
             }
-            JasmineGlyph.Star -> {
+            JasmineGlyph.Photo -> {
+                box(2f, 4f, 20f, 16f)
+                circle(8f, 9f, 1.5f)
+                shape(3f to 18f, 9f to 13f, 12f to 16f, 17f to 10f, 22f to 15f)
+            }
+            JasmineGlyph.Star, JasmineGlyph.StarFilled -> {
                 val star = Path().apply {
                     moveTo(12f * scale, 2.5f * scale)
                     val points = arrayOf(15f to 8.6f, 21.8f to 9.6f, 16.9f to 14.4f,
@@ -396,6 +323,7 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                     for ((x, y) in points) lineTo(x * scale, y * scale)
                     close()
                 }
+                if (glyph == JasmineGlyph.StarFilled) drawPath(star, color)
                 drawPath(star, color, style = stroke)
             }
             JasmineGlyph.ClearGroup -> {
@@ -412,6 +340,15 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
             JasmineGlyph.Clock -> {
                 drawCircle(color, 8f * scale, point(12f, 12f), style = stroke)
                 shape(12f to 7f, 12f to 12f, 15f to 14f)
+            }
+            JasmineGlyph.Eye, JasmineGlyph.EyeOff -> {
+                drawPath(Path().apply {
+                    moveTo(2f * scale, 12f * scale)
+                    cubicTo(7f * scale, 2f * scale, 17f * scale, 2f * scale, 22f * scale, 12f * scale)
+                    cubicTo(17f * scale, 22f * scale, 7f * scale, 22f * scale, 2f * scale, 12f * scale)
+                }, color, style = stroke)
+                circle(12f, 12f, 3f)
+                if (glyph == JasmineGlyph.EyeOff) shape(3f to 3f, 21f to 21f)
             }
             JasmineGlyph.Lock -> {
                 box(5f, 10f, 14f, 11f)
@@ -627,10 +564,9 @@ internal fun MainNavigation(
     onSelect: (MainTab) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val dark = colors.surface.luminance() < 0.5f
-    val inactiveTabColor = if (dark) Color(0xFFA3A3A3) else Color(0xFF646464)
-    val dividerColor = if (dark) Color(0xFFD9EAFF).copy(alpha = 0.25f) else Color.White.copy(alpha = 0.85f)
-    val glassAlpha = if (canBlurBackdrop) 0.70f else 0.96f
+    val nav = LocalJasmineColors.current.navigation
+    val dividerColor = nav.divider
+    val glassAlpha = if (canBlurBackdrop) nav.glassAlpha else 0.96f
     val glass = Brush.verticalGradient(
         listOf(colors.surface.copy(alpha = glassAlpha), colors.surfaceContainerLow.copy(alpha = glassAlpha + 0.04f)),
     )
@@ -674,20 +610,49 @@ internal fun MainNavigation(
                         }
                     }
                     val active = selected == tab
-                    val tabColor = if (!active) inactiveTabColor else if (dark) tab.darkColor else tab.color
+                    val tabColor = if (active) nav[tab].icon else nav.inactive
+                    val glow = nav[tab].glow
                     Box(
                         Modifier.weight(1f).heightIn(min = mainNavigationRowHeight)
                             .selectable(active, interaction, indication = null, enabled = enabled, role = Role.Tab) { onSelect(tab) },
                         contentAlignment = Alignment.Center,
                     ) {
                         if (active) {
-                            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth(0.70f).height(6.dp).clipToBounds().drawWithCache {
-                                val center = Offset(size.width / 2f, size.height)
-                                val radius = center.x.coerceAtLeast(1f)
-                                val tint = Brush.radialGradient(listOf(tabColor.copy(alpha = 0.65f), tabColor.copy(alpha = 0f)),
-                                    center = center, radius = radius)
+                            val spread = remember { Animatable(0f) }
+                            LaunchedEffect(tab) {
+                                spread.animateTo(1f, tween(800, easing = LinearEasing))
+                            }
+                            Box(Modifier.matchParentSize().drawWithCache {
+                                val origin = Offset(size.width / 2f, size.height)
+                                val radius = (size.width * 0.45f).coerceAtLeast(1f)
+                                val height = minOf(radius, size.height)
+                                fun wash(x: Float, y: Float, reach: Float, opacity: Float) =
+                                    Brush.radialGradient(
+                                        0f to glow.copy(alpha = opacity),
+                                        nav.glowStop to glow.copy(alpha = opacity * nav.glowAlpha),
+                                        1f to glow.copy(alpha = 0f),
+                                        center = origin + Offset(x * radius, -y * radius),
+                                        radius = radius * reach,
+                                    )
+                                val base = wash(0f, 0f, 1f, 0.23f)
+                                val left = wash(-0.33f, 0.28f, 0.65f, 0.17f)
+                                val right = wash(0.39f, 0.12f, 0.60f, 0.16f)
                                 onDrawBehind {
-                                    scale(1f, size.height / radius, center) { drawCircle(tint, radius, center) }
+                                    val t = spread.value
+                                    if (t == 0f) return@onDrawBehind
+                                    val reach = t * (2f - t)
+                                    val swell = kotlin.math.sin(t * 2f * Math.PI).toFloat() * (1f - t)
+                                    clipRect {
+                                        scale(reach, reach * height / radius, origin) {
+                                            drawRect(base, alpha = reach)
+                                            scale(1f - 0.32f * swell, 1f + 0.38f * swell, origin) {
+                                                drawRect(left, alpha = reach)
+                                            }
+                                            scale(1f + 0.23f * swell, 1f - 0.42f * swell, origin) {
+                                                drawRect(right, alpha = reach)
+                                            }
+                                        }
+                                    }
                                 }
                             })
                         }
@@ -700,7 +665,7 @@ internal fun MainNavigation(
                                 backdrop = backdrop,
                                 glass = glass,
                                 glassCoordinates = glassCoordinates,
-                                dark = dark,
+                                palette = nav,
                             )
                         }
                         Column(
@@ -737,25 +702,14 @@ internal fun JasmineTab(label: String, selected: Boolean, onClick: () -> Unit, e
 
 private val discoverCategoryShape = RoundedCornerShape(8.dp)
 internal val discoverCategorySpacing = 2.dp
-private val lightCategoryGradients = listOf(
-    Color(0xFFEDF4FF) to Color(0xFFDCE9F8),
-    Color(0xFFF3EEFC) to Color(0xFFE7DFF5),
-    Color(0xFFEAF6F3) to Color(0xFFD8EDE7),
-    Color(0xFFF7F2EB) to Color(0xFFEEE3D6),
-)
-private val darkCategoryGradients = listOf(
-    Color(0xFF22354B) to Color(0xFF1B2A3E),
-    Color(0xFF332C47) to Color(0xFF272138),
-    Color(0xFF203B38) to Color(0xFF192E2D),
-    Color(0xFF3D342C) to Color(0xFF302821),
-)
 
 @Composable
 internal fun DiscoverCategoryTab(categoryId: String, label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed = interaction.collectIsPressedAsState()
-    val gradients = if (colors.surface.luminance() < 0.5f) darkCategoryGradients else lightCategoryGradients
+    val palette = LocalJasmineColors.current.gradient
+    val gradients = palette.categories
     val (startColor, endColor) = gradients[Math.floorMod(categoryId.hashCode(), gradients.size)]
     val shade = (if (selected) 0.08f else 0f) + (if (pressed.value) 0.10f else 0f)
     val bringIntoView = remember { BringIntoViewRequester() }
@@ -773,8 +727,8 @@ internal fun DiscoverCategoryTab(categoryId: String, label: String, selected: Bo
     ) {
         JasmineGlass(
             shape = discoverCategoryShape,
-            tint = lerp(startColor, Color.Black, shade),
-            gradientEnd = lerp(endColor, Color.Black, shade),
+            tint = lerp(startColor, palette.categoryPress, shade),
+            gradientEnd = lerp(endColor, palette.categoryPress, shade),
         ) {
             Box(
                 Modifier.heightIn(min = 34.dp).widthIn(min = 48.dp).padding(horizontal = 10.dp),
@@ -857,7 +811,7 @@ internal fun JasmineLoadingDots(
     delayMillis: Long = 150,
 ) {
     val ready = loadingHasWaited(delayMillis)
-    val dotColors = listOf(Color(0xFF4285F4), Color(0xFFF9AB00), Color(0xFF34A853))
+    val dotColors = FixedColors.loading
     val phase = if (ready) rememberInfiniteTransition(label = "Loading dots").animateFloat(
         initialValue = 0f, targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)), label = "Dot wave",
@@ -956,8 +910,9 @@ internal fun DiscoverSearchButton(onSearch: () -> Unit) {
             sweep.animateTo(1f, tween(250))
         }
     }
-    val edge = remember { Brush.linearGradient(listOf(Color(0xFFC9C5EC), Color(0xFFB1D9D2))) }
-    val fill = remember { Brush.linearGradient(listOf(Color(0xFFF0EDFF), Color(0xFFDDF3ED))) }
+    val palette = LocalJasmineColors.current.gradient
+    val edge = palette.searchEdge
+    val fill = palette.searchFill
     Box(
         Modifier.size(48.dp).clip(shape).semantics(mergeDescendants = true) { contentDescription = "搜索" }
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onSearch),
@@ -985,13 +940,13 @@ internal fun DiscoverSearchButton(onSearch: () -> Unit) {
                             segment.reset()
                             measure.getSegment(start, minOf(end, measure.length), segment)
                             if (end > measure.length) measure.getSegment(0f, end - measure.length, segment)
-                            drawPath(segment, Color(0xFF62AAA0), alpha = 1f - progress, style = glow)
+                            drawPath(segment, palette.searchGlow, alpha = 1f - progress, style = glow)
                         }
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = Color(0xFF34476B))
+            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = palette.searchIcon)
         }
     }
 }

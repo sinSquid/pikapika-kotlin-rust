@@ -56,6 +56,8 @@ pub struct Comic {
 pub struct Detail {
     #[serde(flatten)]
     pub comic: Comic,
+    #[serde(rename = "created_at", alias = "createdAt")]
+    pub created_at: Option<String>,
     pub description: Option<String>,
     pub categories: Vec<String>,
     pub tags: Vec<String>,

@@ -1,5 +1,24 @@
 package app.jasmine.nativeclient
 
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.widget.doAfterTextChanged
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,21 +27,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,9 +44,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -89,17 +96,15 @@ internal fun AccountDialog(
     }
     var password by remember { mutableStateOf("") }
     var switching by remember(session, reauthenticate) { mutableStateOf(session == null || reauthenticate) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val toast = remember { JasmineToastState() }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
     val canLogin = !busy && username.isNotBlank() && password.isNotEmpty()
 
     fun request(failureMessage: String, action: suspend () -> Unit) {
         if (busy) return
         busy = true
-        error = null
         scope.launch {
             try {
                 action()
@@ -107,7 +112,7 @@ internal fun AccountDialog(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                error = failureMessage
+                toast.show(failureMessage, ToastTone.Failure)
             } finally {
                 busy = false
             }
@@ -118,119 +123,136 @@ internal fun AccountDialog(
         if (canLogin) request("登录失败，请检查账号、密码或网络。") { login(username, password) }
     }
 
-    JasmineDialog(
-        title = if (switching) "登录" else "Pika 账号",
-        settingsWidth = true,
+    JasmineModal(
+        layout = ModalLayout(width = ModalSize.Fraction(0.85f), maxWidth = null, contentPadding = PaddingValues(20.dp)),
         onDismissRequest = onClose,
         dismissEnabled = !busy,
-        scrollable = true,
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            color = colors.primaryContainer,
-            contentColor = colors.onPrimaryContainer,
-        ) {
-            Row(
-                modifier = Modifier.padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(shape = CircleShape, color = colors.primary, contentColor = colors.onPrimary) {
-                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                        JasmineIcon(JasmineGlyph.Account, Modifier.size(22.dp), color = colors.onPrimary)
+        scrollBody = true,
+        contentSpacing = 16.dp,
+        header = {
+            Text(if (switching) "账号登录" else "Pika 账号", Modifier.semantics { heading() },
+                fontSize = 18.sp, fontWeight = FontWeight.Medium)
+        },
+        overlay = { JasmineToastHost(toast, abovePanel = true) },
+        footer = {
+            Column(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val button = Modifier.fillMaxWidth()
+                if (switching) {
+                    SettingsGlassButton("登录", busy, "正在登录", canLogin, button, accented = true, onClick = ::submit)
+                    if (session != null) {
+                        TextButton(enabled = !busy, onClick = {
+                            username = ""
+                            password = ""
+                            switching = false
+                        }) { Text("取消切换") }
                     }
-                }
-                if (session == null) {
-                    Text("登录后可以管理收藏和签到", style = type.bodyMedium)
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("当前账号", style = type.labelMedium)
-                        Text(session.username, style = type.titleMedium, fontWeight = FontWeight.SemiBold,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    SettingsGlassButton("切换账号", false, "切换账号", !busy, button, accented = true) {
+                        switching = true
                     }
+                    TextButton(enabled = !busy, onClick = {
+                        request("退出失败，请重试。") { logout() }
+                    }) { Text("退出账号", color = if (busy) colors.onSurfaceVariant else colors.error) }
                 }
             }
-        }
-
-        if (switching) {
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        },
+    ) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (session != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    JasmineIcon(JasmineGlyph.Account, Modifier.size(18.dp), colors.onSurfaceVariant)
+                    Text(session.username, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (switching) {
                 LoginField("用户名", username, { username = it }, !busy, false, ::submit)
                 LoginField("密码", password, { password = it }, !busy, true, ::submit)
-            }
-        }
-
-        error?.let {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.medium,
-                color = colors.errorContainer,
-                contentColor = colors.onErrorContainer,
-            ) {
-                Text(it, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), style = type.bodyMedium)
-            }
-        }
-
-        if (switching) {
-            PikaAccountRecovery(gateway)
-            SettingsGlassButton("登录", busy, "正在登录", canLogin,
-                Modifier.align(Alignment.CenterHorizontally).fillMaxWidth(0.80f).padding(top = 4.dp), ::submit)
-            if (session != null) {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        username = ""
-                        password = ""
-                        error = null
-                        switching = false
-                    },
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                ) { Text("取消切换") }
-            }
-        } else {
-            PikaProfile(gateway)
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    enabled = !busy,
-                    onClick = {
-                        error = null
-                        switching = true
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) { Text("切换账号") }
-                TextButton(
-                    enabled = !busy,
-                    onClick = { request("退出失败，请重试。") { logout() } },
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                ) { Text("退出账号", color = if (busy) colors.onSurfaceVariant else colors.error) }
+                PikaAccountRecovery(gateway)
+            } else {
+                PikaProfile(gateway)
             }
         }
     }
 }
 
-
 @Composable
 private fun LoginField(label: String, value: String, change: (String) -> Unit, enabled: Boolean,
     secret: Boolean, submit: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val glassColors = LocalJasmineColors.current.glass
     var focused by remember { mutableStateOf(false) }
-    val shape = MaterialTheme.shapes.small
-    BasicTextField(value, change, Modifier.fillMaxWidth(0.92f).onFocusChanged { focused = it.isFocused }
-        .semantics { contentDescription = label }, enabled = enabled, singleLine = true,
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-        cursorBrush = SolidColor(colors.primary),
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
-            imeAction = if (secret) ImeAction.Done else ImeAction.Next),
-        keyboardActions = KeyboardActions(onDone = { submit() }),
-        decorationBox = { input ->
-            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .background(colors.surfaceContainerLow, shape)
-                .border(1.dp, if (focused) androidx.compose.ui.graphics.lerp(colors.outlineVariant, colors.outline, 0.32f) else colors.outlineVariant, shape)
-                .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) Text(label, color = colors.onSurfaceVariant)
-                input()
+    var revealed by remember { mutableStateOf(false) }
+    val onSubmit by rememberUpdatedState(submit)
+    val shape = RoundedCornerShape(8.dp)
+    val border by animateColorAsState(
+        if (focused) colors.primary.copy(alpha = glassColors.focusAlpha)
+        else colors.onSurface.copy(alpha = glassColors.borderAlpha), tween(150), label = "Login border")
+    val tint by animateColorAsState(if (focused) colors.primary else colors.onSurfaceVariant,
+        tween(150), label = "Login icon")
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .background(glassColors.field, shape)
+        .border(1.dp, border, shape).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        JasmineIcon(if (secret) JasmineGlyph.Lock else JasmineGlyph.Account, Modifier.size(18.dp), tint)
+        key(glassColors.handleStyle) {
+            AndroidView(
+                modifier = Modifier.weight(1f).padding(start = 10.dp).heightIn(min = 48.dp),
+                factory = { context ->
+                    val theme = glassColors.handleStyle
+                    EditText(ContextThemeWrapper(context, theme), null, 0, R.style.JasmineSearchEditor).apply {
+                        background = null
+                        setPadding(0, 0, 0, 0)
+                        isSaveEnabled = false
+                        isFocusableInTouchMode = true
+                        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                        setSingleLine(true)
+                        textSize = 15f
+                        hint = label
+                        inputType = InputType.TYPE_CLASS_TEXT or (if (secret) InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+                        imeOptions = (if (secret) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NEXT) or
+                            EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                        setOnFocusChangeListener { _, active -> focused = active }
+                        doAfterTextChanged { change(it.toString()) }
+                        if (secret) setOnEditorActionListener { _, action, _ ->
+                            if (action == EditorInfo.IME_ACTION_DONE) onSubmit()
+                            action == EditorInfo.IME_ACTION_DONE
+                        }
+                    }
+                },
+                update = { editor ->
+                    editor.isEnabled = enabled
+                    editor.setTextColor(colors.onSurface.toArgb())
+                    editor.setHintTextColor(colors.onSurfaceVariant.toArgb())
+                    if (editor.text.toString() != value) {
+                        editor.setText(value)
+                        editor.setSelection(editor.length())
+                    }
+                    if (secret && (editor.transformationMethod is PasswordTransformationMethod) == revealed) {
+                        val start = editor.selectionStart.coerceAtLeast(0)
+                        val end = editor.selectionEnd.coerceAtLeast(0)
+                        editor.transformationMethod = if (revealed) null else PasswordTransformationMethod.getInstance()
+                        editor.setSelection(start, end)
+                    }
+                },
+            )
+        }
+        Box(Modifier.size(48.dp)) {
+            if (secret || value.isNotEmpty()) {
+                val action = when {
+                    !secret -> "清空用户名"
+                    revealed -> "隐藏密码"
+                    else -> "显示密码"
+                }
+                IconButton(enabled = enabled, onClick = { if (secret) revealed = !revealed else change("") },
+                    modifier = Modifier.semantics { contentDescription = action }) {
+                    JasmineIcon(when {
+                        !secret -> JasmineGlyph.Close
+                        revealed -> JasmineGlyph.EyeOff
+                        else -> JasmineGlyph.Eye
+                    }, Modifier.size(18.dp), tint)
+                }
             }
-        })
+        }
+    }
 }

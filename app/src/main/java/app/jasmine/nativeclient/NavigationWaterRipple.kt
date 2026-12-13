@@ -58,7 +58,7 @@ internal fun NavigationWaterRipple(
     backdrop: NavigationGlassBackdrop,
     glass: Brush,
     glassCoordinates: LayoutCoordinates?,
-    dark: Boolean,
+    palette: NavigationColors,
 ) {
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val sampledGlass = rememberGraphicsLayer()
@@ -103,10 +103,10 @@ internal fun NavigationWaterRipple(
                                 drawRect(glass, size = Size(glassCoordinates.size.width.toFloat(), glassCoordinates.size.height.toFloat()))
                             }
                         }
-                        sampledGlass.renderEffect = shader.effect(origin, size, radius, time, visibility, dark)
+                        sampledGlass.renderEffect = shader.effect(origin, size, radius, time, visibility, palette)
                         drawLayer(sampledGlass)
                     } else {
-                        drawRippleLighting(contour, origin, radius, time, visibility, dark)
+                        drawRippleLighting(contour, origin, radius, time, visibility, palette)
                     }
                 }
             },
@@ -118,23 +118,25 @@ private class WaterSurfaceShader {
     private val shader = RuntimeShader(waterSurfaceShaderSource)
 
     fun effect(
-        origin: Offset, size: Size, radius: Float, time: Float, visibility: Float, dark: Boolean,
+        origin: Offset, size: Size, radius: Float, time: Float, visibility: Float, palette: NavigationColors,
     ): androidx.compose.ui.graphics.RenderEffect {
         shader.setFloatUniform("origin", origin.x, origin.y)
         shader.setFloatUniform("bounds", size.width, size.height)
         shader.setFloatUniform("radius", radius)
         shader.setFloatUniform("time", time)
         shader.setFloatUniform("visibility", visibility)
-        shader.setFloatUniform("darkMode", if (dark) 1f else 0f)
+        shader.setFloatUniform("sheenStrength", palette.sheen)
+        shader.setFloatUniform("shadowTint", palette.shaderShadow.red, palette.shaderShadow.green, palette.shaderShadow.blue)
+        shader.setFloatUniform("lightTint", palette.shaderLight.red, palette.shaderLight.green, palette.shaderLight.blue)
         return RenderEffect.createRuntimeShaderEffect(shader, "glass").asComposeRenderEffect()
     }
 }
 
 private fun DrawScope.drawRippleLighting(
-    contour: Path, origin: Offset, radius: Float, time: Float, visibility: Float, dark: Boolean,
+    contour: Path, origin: Offset, radius: Float, time: Float, visibility: Float, palette: NavigationColors,
 ) {
-    val highlight = Color.White
-    val shadow = if (dark) Color(0xFF030C1B) else Color(0xFF526784)
+    val highlight = palette.highlight
+    val shadow = palette.shadow
     val lifetime = visibility * (1f - time) * (1f - time)
     val impact = (1f - time * 4.2f).coerceAtLeast(0f) * visibility
     if (impact > 0f) {
@@ -181,7 +183,9 @@ uniform float2 bounds;
 uniform float radius;
 uniform float time;
 uniform float visibility;
-uniform float darkMode;
+uniform float sheenStrength;
+uniform float3 shadowTint;
+uniform float3 lightTint;
 
 float bell(float distance, float spread) {
     float x = distance / spread;
@@ -229,9 +233,9 @@ half4 main(float2 pixel) {
     float light = dot(slope, float2(-0.42, -0.91));
     float cavity = max(0.0, -surfaceHeight(point));
     float shadow = clamp(-light * 0.17 + cavity * 0.32, 0.0, 0.68);
-    float sheen = smoothstep(0.12, 1.65, light) * mix(0.62, 0.46, darkMode);
-    half3 shaded = mix(sample.rgb, half3(0.055, 0.11, 0.19), half(shadow));
-    shaded = mix(shaded, half3(0.94, 0.98, 1.0), half(sheen));
+    float sheen = smoothstep(0.12, 1.65, light) * sheenStrength;
+    half3 shaded = mix(sample.rgb, half3(shadowTint), half(shadow));
+    shaded = mix(shaded, half3(lightTint), half(sheen));
     float coverage = fade * smoothstep(0.006, 0.24, max(length(slope), cavity));
     return half4(shaded * half(coverage), half(coverage));
 }

@@ -72,6 +72,8 @@ pub(super) fn folder_ids(
 }
 
 fn stable_ids(path: &Path, album: u64, episodes: &mut [Value], seeds: &Value) -> Result<()> {
+    // The API may return descending pages. Sort the complete directory before caching it.
+    episodes.sort_by_key(|ep| ep["order"].as_u64());
     let mut db = open(path)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(saved) = seeds.as_object() {
@@ -266,6 +268,17 @@ pub(super) fn favorite_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_uses_numeric_order_across_pages_without_changing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids.json");
+        for orders in [[1, 2, 3, 10], [10, 3, 2, 1], [3, 10, 1, 2]] {
+            let mut rows = orders.map(|order| json!({"order":order,"remote_id":format!("ep{order}")}));
+            stable_ids(&path, 5, &mut rows, &Value::Null).unwrap();
+            assert_eq!(rows.map(|row| row["order"].as_u64().unwrap()), [1, 2, 3, 10]);
+        }
+    }
 
     #[test]
     fn migration_keeps_local_ids_and_reopens_without_json() {

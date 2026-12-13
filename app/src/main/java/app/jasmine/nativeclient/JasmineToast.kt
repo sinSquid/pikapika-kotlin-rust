@@ -62,11 +62,11 @@ internal class JasmineToastState {
 internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = false) {
     val message = state.message ?: return
     val colors = MaterialTheme.colorScheme
-    val dark = colors.surface.luminance() < 0.5f
+    val status = LocalJasmineColors.current.status
     val accent = when (message.tone) {
         ToastTone.Info -> colors.primary
-        ToastTone.Success -> if (dark) Color(0xFF69DDC0) else Color(0xFF007668)
-        ToastTone.Failure -> if (dark) Color(0xFFFFAB97) else Color(0xFFAD4235)
+        ToastTone.Success -> status.success
+        ToastTone.Failure -> status.failure
     }
     val glyph = when (message.tone) {
         ToastTone.Info -> JasmineGlyph.Info

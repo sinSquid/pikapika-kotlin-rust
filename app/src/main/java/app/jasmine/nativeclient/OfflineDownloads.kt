@@ -48,6 +48,7 @@ internal data class DownloadEntry(
     val state: String,
     val downloadedPages: Int,
     val created: Long = 0,
+    val nextId: Long? = null,
 )
 
 private fun PageLocation.isReadable(): Boolean {
@@ -160,14 +161,14 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
                 CASE WHEN d.state='ready' THEN d.total WHEN d.total > 0 THEN (
                     SELECT COUNT(*) FROM download_pages p
                     WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter AND p.page>=0 AND p.page<d.total
-                ) ELSE 0 END, d.created
+                ) ELSE 0 END, d.created, d.next_id
                 FROM downloads d WHERE $conditions ORDER BY d.album_title, d.album, d.chapter""",
             listOfNotNull(account, album, chapter).map { it.toString() }.toTypedArray(),
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                        cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7)))
+                        cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7), cursor.getLong(8).takeIf { it > 0 }))
                 }
             }
         }

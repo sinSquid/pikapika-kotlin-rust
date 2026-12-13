@@ -27,6 +27,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+
+
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,9 +67,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -110,13 +120,14 @@ internal fun AlbumScreen(
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
-    var detailTab by rememberSaveable(album.id) { mutableStateOf(0) }
+    var selectedTab by rememberSaveable(album.id) { mutableStateOf(0) }
+    val detailTab = if (selectedTab == 2 && album.authors.isEmpty()) 3 else selectedTab
     val comments = detailTab == 1
     var recommendations by remember(album.id, gateway) { mutableStateOf<List<CatalogItem>?>(null) }
     var recommendationFailed by remember(album.id, gateway) { mutableStateOf(false) }
     var recommendationRetry by remember(album.id) { mutableStateOf(0) }
     LaunchedEffect(album.id, gateway, detailTab, recommendationRetry) {
-        if (detailTab != 2 || recommendations != null) return@LaunchedEffect
+        if (detailTab != 3 || recommendations != null) return@LaunchedEffect
         recommendationFailed = false
         try {
             recommendations = gateway.recommendations(album.id)
@@ -126,6 +137,7 @@ internal fun AlbumScreen(
             recommendationFailed = true
         }
     }
+    val commentScroll = rememberLazyListState()
     val relatedScroll = rememberLazyListState()
     var chapterPage by rememberSaveable(album.id) { mutableStateOf(1) }
     var commentPage by rememberSaveable(album.id) { mutableStateOf(1) }
@@ -228,32 +240,35 @@ internal fun AlbumScreen(
 
     val overview: LazyListScope.() -> Unit = {
         item {
-            Column(Modifier.fillMaxWidth().padding(bottom = if (comments) 0.dp else 6.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(Modifier.fillMaxWidth()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                         BookCover(album.id, gateway, format = CoverFormat.Detail)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                                 val titleStyle = MaterialTheme.typography.headlineSmall
                                 Text(
                                     album.title, Modifier.weight(1f),
-                                    style = titleStyle.copy(fontSize = 18.sp,
-                                        lineHeight = 24.sp),
-                                    fontWeight = FontWeight.Normal, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    style = titleStyle.copy(fontSize = 16.sp,
+                                        lineHeight = 21.sp),
+                                    fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
 
                             }
                             if (album.authors.isNotEmpty()) AlbumSearchTerms(
                                 album.authors, "、", MaterialTheme.typography.bodyMedium, enabled && !posting,
                             ) { onSearchTerm(it, 2) }
-                            if (album.tags.isNotEmpty()) AlbumSearchTerms(
-                                album.tags, " · ", MaterialTheme.typography.labelMedium, enabled && !posting, maxLines = 3,
-                            ) { onSearchTerm(it, 3) }
                             PikaTagAction(album, account)
+                            album.published?.let { Text("发布  $it", fontSize = 12.sp, color = colors.onSurfaceVariant) }
+                            album.updated?.let {
+                                val date = remember(it) { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date(it)) }
+                                Text("更新  $date", fontSize = 12.sp, color = colors.onSurfaceVariant)
+                            }
                         }
                     }
 
                 }
+                AlbumStatistics(album)
                 Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                     val actionColors = LocalActionIconColors.current
                     AlbumActionIcon(
@@ -292,62 +307,119 @@ internal fun AlbumScreen(
                         canFavorite && favorite, actionColors.moveFavorite, onClick = onMove,
                     )
                     AlbumActionIcon(
-                        if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+                        if (favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
                         if (favorite) "取消收藏" else "收藏", canFavorite,
-                        if (favorite) actionColors.favorite else colors.onSurfaceVariant,
+                        if (favorite) LocalJasmineColors.current.status.starred else colors.onSurfaceVariant,
                         waiting = favoriteBusy, onClick = onFavorite,
                     )
 
                 }
+                AlbumTerms(album, enabled && !posting, onSearchTerm)
             }
         }
         if (album.description.isNotBlank()) item {
-            Column(Modifier.padding(bottom = if (comments) 0.dp else 6.dp).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.padding(top = 4.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("简介", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(album.description, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                    maxLines = if (expanded) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { if (!expanded) canExpand = it.hasVisualOverflow })
-                if (canExpand || expanded) {
-                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "展开简介") }
+                Row {
+                    Text(album.description, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant, maxLines = if (expanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { if (!expanded) canExpand = it.hasVisualOverflow })
+                    if (canExpand || expanded) ExpandDetail("简介", expanded) { expanded = !expanded }
                 }
             }
         }
-        item(key = "detail-tabs") {
-            Column {
-                val dateFormat = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()) }
-                val dates = listOfNotNull(album.published?.let { "发布 ${dateFormat.format(java.util.Date(it))}" },
-                    album.updated?.let { "更新 ${dateFormat.format(java.util.Date(it))}" }).joinToString(" · ")
-                if (dates.isNotEmpty()) Text(dates, style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(Modifier.height(40.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    JasmineTab("章节 ${album.chapters.size}", detailTab == 0, onClick = { detailTab = 0 }, enabled = !posting)
-                    JasmineTab("评论", comments, onClick = {
-                        chapterJob?.cancel()
-                        pendingChapter = null
-                        detailTab = 1
-                    })
-                    JasmineTab("推荐", detailTab == 2, onClick = { detailTab = 2 }, enabled = !posting)
-                }
-                HorizontalDivider(color = colors.outlineVariant)
-            }
-        }
-    }
-    if (detailTab == 2) {
-        LazyColumn(state = relatedScroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            overview()
-            val relatedItems = recommendations.orEmpty()
-            if (relatedItems.isEmpty()) item {
-                Box(Modifier.fillMaxWidth().heightIn(min = 120.dp), contentAlignment = Alignment.Center) {
-                    when {
-                        recommendationFailed -> JasmineRetryButton("推荐", onRetry = { recommendationRetry++ })
-                        recommendations == null -> JasmineLoadingDots("正在加载推荐")
-                        else -> Text("暂无推荐")
+        stickyHeader(key = "detail-tabs") {
+            JasmineGlass(Modifier.fillMaxWidth(), RectangleShape, fillOpacity = 0.9f) {
+                Row(Modifier.fillMaxWidth().height(40.dp).selectableGroup()) {
+                    val labels = listOfNotNull("章节" to album.chapters.size.toLong(), "评论" to album.commentCount,
+                        if (album.authors.isEmpty()) null else "同作者" to null, "推荐" to null)
+                    labels.forEachIndexed { index, (label, count) ->
+                        val tab = if (index == 2 && album.authors.isEmpty()) 3 else index
+                        val selected = tab == detailTab
+                        Box(Modifier.weight(1f).height(40.dp).selectable(selected, enabled = !posting, role = Role.Tab) {
+                            if (!selected) {
+                                chapterJob?.cancel()
+                                pendingChapter = null
+                                selectedTab = tab
+                            }
+                        }, contentAlignment = Alignment.Center) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(label, fontSize = 14.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                    color = if (selected) colors.primary else colors.onSurfaceVariant)
+                                count?.let { Text(compactCount(it), Modifier.padding(start = 3.dp), fontSize = 11.sp,
+                                    color = colors.onSurfaceVariant, maxLines = 1) }
+                            }
+                            if (selected) Box(Modifier.align(Alignment.BottomCenter).size(24.dp, 3.dp)
+                                .background(colors.primary, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+                        }
                     }
                 }
             }
-            items(relatedItems.chunked(4), key = { row -> row.first().id }) { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        }
+    }
+    val authorLists = remember(gateway, album.id) { mutableMapOf<String, Pair<CatalogState, LazyListState>>() }
+    var selectedAuthor by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
+    if (detailTab >= 2) {
+        val author = if (detailTab == 2) {
+            selectedAuthor?.takeIf { it in album.authors } ?: album.authors.firstOrNull()
+        } else null
+        val entry = author?.let { name ->
+            authorLists.getOrPut(name) {
+                CatalogState(gateway, scope, CatalogQuery.Search(name, 2, "ua"),
+                    onError = { toast.show(it, ToastTone.Failure) }, onSearch = {}) to LazyListState()
+            }
+        }
+        val state = entry?.first
+        val scroll = entry?.second ?: relatedScroll
+        val results = state?.items?.filter { it.id != album.id } ?: recommendations.orEmpty()
+        LaunchedEffect(state) {
+            if (state == null) return@LaunchedEffect
+            if (state.items.isEmpty() && !state.failed) state.fetch()
+            var retryArmed = !scroll.isScrollInProgress
+            snapshotFlow {
+                val info = scroll.layoutInfo
+                val nearEnd = (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 3
+                Triple(nearEnd && !state.loading && state.hasMore && (!state.failed || scroll.lastScrolledForward),
+                    scroll.isScrollInProgress, state.items.size)
+            }.collect { (ready, scrolling, size) ->
+                if (!scrolling) retryArmed = true
+                if (ready && (!state.failed || (size > 0 && scrolling && retryArmed))) {
+                    retryArmed = false
+                    state.fetch(fromScroll = true)
+                }
+            }
+        }
+        LazyColumn(state = scroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 14.dp),
+        ) {
+            overview()
+            if (author != null && album.authors.size > 1) item {
+                Spacer(Modifier.height(14.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    items(album.authors.size) { i ->
+                        val name = album.authors[i]
+                        val selected = author == name
+                        Text(name, Modifier.selectable(selected, role = Role.Tab) { selectedAuthor = name }.padding(vertical = 10.dp),
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                            color = if (selected) colors.primary else colors.onSurfaceVariant)
+                    }
+                }
+            }
+            if (state == null && recommendations == null) item {
+                if (recommendationFailed) JasmineRetryIcon("重新加载推荐") { recommendationRetry++ }
+                else JasmineLoadingDots("加载推荐")
+            } else if (state != null && results.isEmpty() && (state.loading || state.hasMore)) item {
+                Spacer(Modifier.height(14.dp))
+                Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                    if (state.failed) JasmineRetryIcon("重新加载同作者作品") { state.fetch() }
+                    else JasmineLoadingDots("加载同作者作品")
+                }
+            } else if (results.isEmpty()) item {
+                Spacer(Modifier.height(14.dp))
+                Box(Modifier.fillMaxWidth().heightIn(min = 120.dp), contentAlignment = Alignment.Center) { Text(if (state == null) "暂无推荐" else "暂无其他作品") }
+            }
+            items(results.chunked(4), key = { row -> row.first().id }) { row ->
+                Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     row.forEach { related ->
                         Column(Modifier.weight(1f).clickable(enabled = enabled && !posting,
                             interactionSource = null, indication = null) { onRelated(related) }) {
@@ -364,6 +436,12 @@ internal fun AlbumScreen(
                     repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
+            if (results.isNotEmpty() && state?.loading == true) item {
+                Spacer(Modifier.height(14.dp))
+                Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                    JasmineLoadingDots("加载下一页")
+                }
+            }
         }
         return
     }
@@ -374,7 +452,7 @@ internal fun AlbumScreen(
             onPage = { commentPage = it },
             onPageInfo = { size, total -> commentPageSize = size; commentPageCount = total },
             onPostingChanged = { posting = it; onPostingChanged(it) },
-            tabsIndex = tabsIndex, overview = overview,
+            listState = commentScroll, tabsIndex = tabsIndex, overview = overview,
         )
         return
     }
@@ -465,7 +543,7 @@ internal fun AlbumScreen(
 @Composable
 private fun AlbumSearchTerms(
     terms: List<String>, separator: String, style: TextStyle, enabled: Boolean,
-    maxLines: Int = Int.MAX_VALUE, onSearch: (String) -> Unit,
+    maxLines: Int = Int.MAX_VALUE, overflowed: (Boolean) -> Unit = {}, onSearch: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val link = TextLinkStyles(style = SpanStyle(color = colors.primary),
@@ -478,7 +556,8 @@ private fun AlbumSearchTerms(
             } else append(term)
         }
     }
-    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+        onTextLayout = { overflowed(it.hasVisualOverflow) })
 }
 
 @Composable
@@ -551,4 +630,59 @@ private fun ChapterCheckbox(checked: Boolean, enabled: Boolean, description: Str
             if (checked) JasmineIcon(JasmineGlyph.Check, Modifier.size(16.dp), color = colors.onPrimary)
         }
     }
+}
+private fun compactCount(value: Long): String =
+    if (value < 10000) value.toString() else String.format(java.util.Locale.ROOT, "%.1f万", value / 10000.0)
+
+@Composable
+private fun AlbumStatistics(album: Album) {
+    val colors = MaterialTheme.colorScheme
+    val status = LocalJasmineColors.current.status
+    if (album.views == null && album.likes == null && album.photos == null) return
+    Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+        @Composable
+        fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color) {
+            if (value == null) return
+            Row(Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "$label $value" },
+                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                JasmineIcon(glyph, Modifier.size(16.dp), tint)
+                Text(compactCount(value), Modifier.padding(start = 4.dp), color = colors.onSurfaceVariant,
+                    fontSize = 12.sp, maxLines = 1)
+            }
+        }
+        Stat("观看", album.views, JasmineGlyph.Eye, status.views)
+        Stat("点赞", album.likes, if (album.liked == true) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+            status.likes)
+        Stat("图片", album.photos, JasmineGlyph.Photo, status.photos)
+    }
+}
+
+@Composable
+private fun ExpandDetail(label: String, open: Boolean, toggle: () -> Unit) {
+    Box(Modifier.size(48.dp, 32.dp).clickable(onClickLabel = if (open) "收起$label" else "展开$label",
+        onClick = toggle), contentAlignment = Alignment.Center) {
+        SettingsExpandArrow(open)
+    }
+}
+
+@Composable
+private fun AlbumTerms(album: Album, enabled: Boolean, search: (String, Int) -> Unit) {
+    @Composable
+    fun Group(label: String, values: List<String>, field: Int) {
+        if (values.isEmpty()) return
+        var open by rememberSaveable(album.id, label) { mutableStateOf(false) }
+        var overflow by remember(album.id, label) { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.width(36.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.weight(1f)) {
+                AlbumSearchTerms(values, "    ", MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp),
+                    enabled, maxLines = if (open) Int.MAX_VALUE else 1,
+                    overflowed = { if (!open) overflow = it }) { search(it, field) }
+            }
+            if (open || overflow) ExpandDetail(label, open) { open = !open }
+        }
+    }
+    Group("标签", album.tags, 3)
+    Group("作品", album.works, 1)
+    Group("角色", album.actors, 4)
 }

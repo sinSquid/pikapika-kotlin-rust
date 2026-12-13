@@ -233,6 +233,9 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
 fn dispatch(r: &Value, path: &Path) -> Result<Value> {
     let method = r["method"].as_str().unwrap_or_default();
     let mut api = client(r)?;
+    if let Some(ms) = r["budget_ms"].as_u64() {
+        api.set_budget(ms);
+    }
     if let Some(token) = r["session"]["pica_token"].as_str() {
         api.restore_session(token)?;
     }
@@ -349,7 +352,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let chapters = directory.as_ref();
             Ok(
                 json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,"liked":detail.is_liked,"likes_count":detail.likes_count,
-                "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
+                "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"published":detail.created_at,"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
             )
         }
         "toggle_favorite" => {
@@ -537,6 +540,7 @@ pub fn respond(request: &Value, path: &Path) -> Value {
                 Failure::Api(Error::Service { status, code, .. }) => {
                     ("service", code.or(Some(status.as_u16().into())))
                 }
+                Failure::Api(Error::Deadline) => ("timeout", None),
                 Failure::Api(Error::Transport(e)) if e.is_timeout() => ("timeout", None),
                 Failure::Api(Error::Transport(_)) => ("network", None),
                 _ => ("response", None),

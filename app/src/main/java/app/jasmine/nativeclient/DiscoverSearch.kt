@@ -79,11 +79,11 @@ internal val catalogSearchFields = listOf(0 to "关键词", 1 to "作品", 2 to 
 @Composable
 private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val dark = colors.surface.luminance() < 0.5f
+    val panel = LocalJasmineColors.current.gradient.searchPanel
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val start = if (dark) Color(0xFF293D54) else Color(0xFFE4EEF8)
-    val end = if (dark) Color(0xFF3C3453) else Color(0xFFEDE5F7)
+    val start = panel.first
+    val end = panel.second
     val strength = if (enabled) 0.90f else 0.32f
     val alpha = if (enabled) 0.86f else 0.68f
     val fill = Brush.linearGradient(
@@ -104,7 +104,7 @@ private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             if (pressed && enabled) Box(Modifier.matchParentSize().padding(1.dp)
-                .background(Color.Black.copy(alpha = 0.14f), RoundedCornerShape(7.dp)))
+                .background(FixedColors.black.copy(alpha = 0.14f), RoundedCornerShape(7.dp)))
             Text("搜索", style = MaterialTheme.typography.labelLarge,
                 color = if (enabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.60f))
         }
@@ -124,18 +124,18 @@ private fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit
         unfocusedBorderColor = colors.outlineVariant.copy(alpha = 0.64f),
     )
     val textSizeSp = MaterialTheme.typography.bodyLarge.fontSize.value
-    val dark = colors.surface.luminance() < 0.5f
+    val glassColors = LocalJasmineColors.current.glass
     val change by rememberUpdatedState(onValueChange)
     val submit by rememberUpdatedState(onSubmit)
     Box(Modifier.fillMaxWidth().padding(top = labelInset).height(40.dp)) {
         OutlinedTextFieldDefaults.DecorationBox(
             value = value,
             innerTextField = {
-                key(dark) {
+                key(glassColors.handleStyle) {
                     AndroidView(
                         modifier = Modifier.fillMaxWidth().fillMaxHeight(),
                         factory = { context ->
-                            val theme = if (dark) R.style.SearchHandlesDark else R.style.SearchHandlesLight
+                            val theme = glassColors.handleStyle
                             EditText(ContextThemeWrapper(context, theme), null, 0, R.style.JasmineSearchEditor).apply {
                                 background = null
                                 setPadding(0, 0, 0, 0)
@@ -145,7 +145,7 @@ private fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit
                                 contentDescription = "搜作品名或标签"
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
                                 setTextColor(colors.onSurface.toArgb())
-                                highlightColor = colors.primary.copy(alpha = if (dark) 0.26f else 0.22f).toArgb()
+                                highlightColor = colors.primary.copy(alpha = glassColors.selectionAlpha).toArgb()
                                 filters = arrayOf(InputFilter.LengthFilter(200))
                                 imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
                                 setText(value)
@@ -281,8 +281,8 @@ private fun DiscoverSearchContent(
     Column(Modifier.padding(start = jasmineGutter, top = 16.dp, end = jasmineGutter)) {
         SearchInput(input, { input = it.take(200) }, ::submit)
         Row(Modifier.height(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            JasmineSelect(catalogSearchFields, field, plain = true) { field = it }
-            JasmineSelect(catalogOrders, order, plain = true) { order = it }
+            JasmineSelect(catalogSearchFields, field, plain = true, spacing = JasmineSelectSpacing.Dense) { field = it }
+            JasmineSelect(catalogOrders, order, plain = true, spacing = JasmineSelectSpacing.Dense) { order = it }
         }
         val view = LocalView.current
         var spaceBelow by remember { mutableIntStateOf(0) }

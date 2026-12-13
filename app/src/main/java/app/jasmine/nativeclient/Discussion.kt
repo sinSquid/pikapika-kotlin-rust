@@ -38,13 +38,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -80,9 +80,9 @@ internal fun Discussion(
     gateway: ReaderGateway, album: Long, account: AccountSession?, toast: JasmineToastState,
     page: Int, pageSize: Int, totalPages: Int, onPage: (Int) -> Unit,
     onPageInfo: (Int, Int) -> Unit, onPostingChanged: (Boolean) -> Unit,
-    tabsIndex: Int, overview: LazyListScope.() -> Unit,
+    listState: androidx.compose.foundation.lazy.LazyListState, tabsIndex: Int, overview: LazyListScope.() -> Unit,
 ) {
-    val listState = rememberLazyListState()
+
     var rows by remember(album) { mutableStateOf<List<CommentLine>>(emptyList()) }
     var attempt by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
@@ -121,18 +121,22 @@ internal fun Discussion(
         loading = true
         failed = false
         try {
-            val data = gateway.comments(album, page)
-            val list = data.optJSONArray("list")
-            val number = list?.length() ?: 0
-            rows = buildList {
-                for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+            fun display(data: JSONObject) {
+                val list = data.optJSONArray("list")
+                val number = list?.length() ?: 0
+                rows = buildList {
+                    for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+                }
+                val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
+                val observedPageSize = if (page == 1 && number > 0) number else pageSize
+                val lastPage = total?.let { pageCountFor(it, observedPageSize) }
+                    ?: (page + if (number == observedPageSize) 1 else 0)
+                onPageInfo(observedPageSize, lastPage)
+                if (page > lastPage) onPage(lastPage)
             }
-            val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
-            val observedPageSize = if (page == 1 && number > 0) number else pageSize
-            val lastPage = total?.let { pageCountFor(it, observedPageSize) }
-                ?: (page + if (number == observedPageSize) 1 else 0)
-            onPageInfo(observedPageSize, lastPage)
-            if (page > lastPage) onPage(lastPage)
+            display(gateway.comments(album, page))
+            loading = false
+            gateway.refreshedComments(album, page)?.let(::display)
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -166,11 +170,11 @@ internal fun Discussion(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.exclude(
                 WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout))),
             contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, bottom = footerHeight + 14.dp, top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             overview()
             item(key = "comment-input") {
                 if (account != null) {
+                    Spacer(Modifier.height(5.dp))
                     val editorRegion = remember { BringIntoViewRequester() }
                     val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
                     LaunchedEffect(focused, imeHeight) {
@@ -199,7 +203,7 @@ internal fun Discussion(
                                 }
                             })
                         SettingsGlassButton("提交评论", sending, "正在提交评论", !sending && draft.isNotBlank(),
-                            Modifier.width(112.dp), ::sendComment)
+                            Modifier.width(112.dp), onClick = ::sendComment)
                         LaunchedEffect(focusReply) {
                             if (focusReply) {
                                 focus.requestFocus()
@@ -211,8 +215,12 @@ internal fun Discussion(
                 }
             }
             when {
-                loading -> item { DiscussionSkeleton() }
+                loading -> item {
+                    Spacer(Modifier.height(5.dp))
+                    DiscussionSkeleton()
+                }
                 failed -> item {
+                    Spacer(Modifier.height(5.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                         contentAlignment = Alignment.Center,
@@ -220,11 +228,12 @@ internal fun Discussion(
                         JasmineRetryIcon("评论列表加载失败，点击重试") { attempt++ }
                     }
                 }
-                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(top = 29.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
                     Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 else -> {
                     items(threads) { thread ->
+                        Spacer(Modifier.height(5.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         var expanded by remember(thread) { mutableStateOf(false) }
                         for (comment in if (expanded) thread else thread.take(1)) {

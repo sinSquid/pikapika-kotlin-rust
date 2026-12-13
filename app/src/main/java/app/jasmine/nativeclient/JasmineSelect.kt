@@ -28,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
+import androidx.compose.ui.unit.sp
 
 private val selectOptionHeight = 48.dp
 internal val joinedSelectRadius = 10.dp
@@ -65,8 +67,9 @@ internal fun joinedSelectBrush(accent: Color): Brush {
     )
 }
 
+
 internal enum class JasmineSelectSpacing(val gap: Dp) {
-    Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
+    Dense(3.dp), Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
 }
 
 @Composable
@@ -82,14 +85,16 @@ internal fun <T> JasmineSelect(
     spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal,
     joinedBrush: Brush? = null,
     onMenuBounds: ((Rect) -> Unit)? = null,
+    alignEnd: Boolean = false,
     onSelect: (T) -> Unit,
 ) {
     var localExpanded by remember { mutableStateOf(false) }
     val canOpen = enabled && options.isNotEmpty()
     val label = options.firstOrNull { it.first == selected }?.second ?: options.firstOrNull()?.second ?: "—"
     val colors = MaterialTheme.colorScheme
+    val dense = spacing == JasmineSelectSpacing.Dense
     val joined = joinedBrush != null
-    val optionHeight = if (joined) 40.dp else selectOptionHeight
+    val optionHeight = if (joined) 40.dp else if (dense) 36.dp else selectOptionHeight
     val optionGap = if (joined) 0.dp else spacing.gap
     val selectMenuHeight = if (joined) optionHeight * 7 + 8.dp
         else optionHeight * 6 + optionGap * 5 + 16.dp
@@ -97,7 +102,7 @@ internal fun <T> JasmineSelect(
         else RoundedCornerShape(bottomStart = joinedSelectRadius, bottomEnd = joinedSelectRadius)
     var anchorWidth by remember { mutableStateOf(0) }
     val menuWidth = if (joinedBrush == null) width else with(LocalDensity.current) { anchorWidth.toDp() }
-    val anchorModifier = if (joinedBrush == null) Modifier else Modifier.onSizeChanged { anchorWidth = it.width }
+    val anchorModifier = if (!joined && !alignEnd) Modifier else Modifier.onSizeChanged { anchorWidth = it.width }
     val fill = Brush.linearGradient(
         listOf(lerp(colors.surface, colors.primary, 0.08f).copy(alpha = 0.92f),
             colors.surfaceContainerHigh.copy(alpha = 0.92f)),
@@ -146,6 +151,9 @@ internal fun <T> JasmineSelect(
             layout(menu.width, menu.height - trim * 2) { menu.placeRelative(0, -trim) }
         }
         DropdownMenu(
+            offset = with(androidx.compose.ui.platform.LocalDensity.current) {
+                androidx.compose.ui.unit.DpOffset((anchorWidth.toDp() - width).coerceAtLeast(0.dp), 0.dp)
+            },
             expanded = canOpen && (expanded ?: localExpanded),
             onDismissRequest = { setExpanded(false) },
             // The Material menu owns scrolling, including when the keyboard reduces the viewport.
@@ -167,12 +175,15 @@ internal fun <T> JasmineSelect(
                             setExpanded(false)
                             onSelect(value)
                         }
-                        .padding(horizontal = if (joinedBrush == null) 12.dp else 8.dp, vertical = if (joinedBrush == null) 8.dp else 4.dp),
+                        .padding(horizontal = if (joinedBrush == null) 12.dp else 8.dp, vertical = if (joined || dense) 4.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        textAlign = if (alignEnd) androidx.compose.ui.text.style.TextAlign.End else null,
+                        fontSize = if (dense) 14.sp else MaterialTheme.typography.bodyMedium.fontSize)
                     if (active) JasmineIcon(JasmineGlyph.Check, Modifier.size(18.dp), color = colors.primary)
+                    else if (alignEnd) Spacer(Modifier.size(18.dp))
                 }
             }
         }
