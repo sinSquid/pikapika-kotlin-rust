@@ -287,6 +287,14 @@ internal class ReaderGateway(
         AccountSession.decode(data.toString()) ?: throw IOException("invalid login response")
     }
 
+    suspend fun likeStatus(id: Long): Pair<Boolean, Long> = withContext(background) {
+        val owner = checkNotNull(session)
+        check(SessionVault.isCurrentOwner(owner))
+        val data = invoke(JSONObject().put("method", "like_status").put("id", id))
+        check(SessionVault.isCurrentOwner(owner))
+        data.getBoolean("liked") to data.getLong("likes_count")
+    }
+
     suspend fun validateSession() {
         measuredApi("favorite/session", JSONObject().put("method", "validate_session")) { Unit }
     }
@@ -785,12 +793,13 @@ internal class ReaderGateway(
                     if (error.loginRejected) logRejection(error)
                     error
                 }
-                if (failure?.loginRejected == true && !SessionVault.isCurrent(latest)) {
+                if (failure?.loginRejected == true) {
+                    val current = SessionVault.isCurrent(latest)
                     if (attempt == 0) {
-                        latest = SessionVault.begin(owner)
+                        if (!current) latest = SessionVault.begin(owner)
                         continue
                     }
-                    throw ApiFailure("unverified", null)
+                    if (!current) throw ApiFailure("unverified", null)
                 }
                 val status = when {
                     failure == null -> LoginStatus.Authenticated

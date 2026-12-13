@@ -344,6 +344,11 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             };
             catalog(path, results.docs, results.total)
         }
+        "like_status" => {
+            let id = resolve(path, item(r, "id")?)?;
+            let detail = api.detail(&id)?;
+            Ok(json!({"liked":detail.is_liked,"likes_count":detail.likes_count}))
+        }
         "album" => {
             let key = item(r, "id")?;
             let id = resolve(path, key)?;

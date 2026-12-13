@@ -1,81 +1,61 @@
 package app.jasmine.nativeclient
 
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+internal data class LikeAction(val busy: Boolean, val enabled: Boolean, val label: String, val click: () -> Unit)
+
 @Composable
-internal fun PikaLike(
+internal fun rememberLikeAction(
     album: Album,
     gateway: ReaderGateway,
     enabled: Boolean,
     toast: JasmineToastState,
     synchronized: (Boolean, Long) -> Unit,
-) {
-    var liked by remember(album) { mutableStateOf(album.liked) }
-    var busy by remember { mutableStateOf(false) }
-    var uncertain by remember { mutableStateOf(false) }
+): LikeAction {
+    var busy by remember(gateway, album.id) { mutableStateOf(false) }
+    var uncertain by remember(gateway, album.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    suspend fun refresh() {
-        val current = gateway.album(album.id, refresh = true)
-        check(current.liked != null) { "点赞状态不可用" }
-        liked = current.liked
-        uncertain = false
-        synchronized(current.liked, current.likesCount)
+    val label = when {
+        busy -> "正在同步点赞"
+        uncertain || album.liked == null -> "刷新点赞状态"
+        album.liked -> "取消点赞"
+        else -> "点赞"
     }
-    LaunchedEffect(gateway, album.id, album.liked) {
-        if (!busy) uncertain = album.liked == null
-    }
-    AlbumActionIcon(
-        icon = if (liked == true) JasmineGlyph.LikeFilled else JasmineGlyph.Like,
-        description =
-            when {
-                busy -> "正在同步点赞"
-                uncertain -> "刷新点赞状态"
-                liked == true -> "取消点赞"
-                else -> "点赞"
-            },
-        enabled = enabled && !busy && (liked != null || uncertain),
-        tint =
-            if (liked == true) LocalActionIconColors.current.favorite
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-        waiting = busy,
-        onClick = {
+    return LikeAction(busy, enabled && !busy, label) {
+        if (enabled && !busy) {
             busy = true
             scope.launch {
                 try {
-                    if (uncertain) refresh()
-                    else {
-                        // A toggle is sent once. Every retry after an ambiguous result is a
-                        // read.
-                        uncertain = true
-                        try {
-                            val data =
-                                gateway.pica(
-                                    JSONObject().put("op", "like_comic").put("id", album.id)
-                                ) as JSONObject
-                            when (data.getString("action")) {
-                                "like" -> liked = true
-                                "unlike" -> liked = false
-                                else -> error("点赞结果未知")
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            /* The following read confirms the final state. */
-                        }
-                        refresh()
+                    val expected = album.liked?.not()
+                    val before = gateway.likeStatus(album.id)
+                    if (uncertain || expected == null || before.first == expected) {
+                        synchronized(before.first, before.second)
+                        uncertain = false
+                        return@launch
                     }
+                    uncertain = true
+                    try {
+                        gateway.pica(JSONObject().put("op", "like_comic").put("id", album.id))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // A lost response may follow a committed toggle. Only read back.
+                    }
+                    val after = gateway.likeStatus(album.id)
+                    synchronized(after.first, after.second)
+                    uncertain = false
+                    if (after.first != expected) toast.show("点赞状态未改变", ToastTone.Failure)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    toast.show("点赞结果未确认，请刷新状态", ToastTone.Failure)
+                    toast.show("点赞状态未确认，请重试", ToastTone.Failure)
                 } finally {
                     busy = false
                 }
             }
-        },
-    )
+        }
+    }
 }

@@ -150,6 +150,7 @@ internal fun AlbumScreen(
     var commentPageSize by rememberSaveable(album.id) { mutableStateOf(10) }
     var commentPageCount by rememberSaveable(album.id) { mutableStateOf(1) }
     var posting by remember(album.id) { mutableStateOf(false) }
+    val like = rememberLikeAction(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
     val tabsIndex = if (album.description.isBlank()) 1 else 2
     LaunchedEffect(progress,account?.uid,album.id,album.chapters) {
         try { progress.catalog(account?.uid,album) }
@@ -268,7 +269,7 @@ internal fun AlbumScreen(
                     }
 
                 }
-                AlbumStatistics(album)
+                AlbumStatistics(album, like)
                 Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                     val actionColors = LocalActionIconColors.current
                     AlbumActionIcon(
@@ -298,7 +299,12 @@ internal fun AlbumScreen(
                     val actionColors = LocalActionIconColors.current
                     key(account?.uid) {
                         PikaSubscriptionIcon(album, account, enabled && !posting, toast)
-                        PikaLike(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
+                        AlbumActionIcon(
+                            if (album.liked == true) JasmineGlyph.LikeFilled else JasmineGlyph.Like,
+                            like.label, like.enabled,
+                            if (album.liked == true) actionColors.favorite else colors.onSurfaceVariant,
+                            waiting = like.busy, onClick = like.click,
+                        )
                     }
                     val favorite = album.favorite == true
                     val canFavorite = enabled && account != null && album.favorite != null && !favoriteBusy
@@ -635,15 +641,18 @@ private fun compactCount(value: Long): String =
     if (value < 10000) value.toString() else String.format(java.util.Locale.ROOT, "%.1f万", value / 10000.0)
 
 @Composable
-private fun AlbumStatistics(album: Album) {
+private fun AlbumStatistics(album: Album, like: LikeAction) {
     val colors = MaterialTheme.colorScheme
     val status = LocalJasmineColors.current.status
     if (album.views == null && album.likes == null && album.photos == null) return
-    Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(32.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically) {
         @Composable
-        fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color) {
+        fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color, action: LikeAction? = null) {
             if (value == null) return
-            Row(Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "$label $value" },
+            val modifier = if (action == null) Modifier else Modifier.clickable(
+                enabled = action.enabled, role = Role.Button, onClickLabel = action.label, onClick = action.click)
+            Row(modifier.semantics(mergeDescendants = true) { contentDescription = "$label $value" },
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 JasmineIcon(glyph, Modifier.size(16.dp), tint)
                 Text(compactCount(value), Modifier.padding(start = 4.dp), color = colors.onSurfaceVariant,
@@ -652,7 +661,7 @@ private fun AlbumStatistics(album: Album) {
         }
         Stat("观看", album.views, JasmineGlyph.Eye, status.views)
         Stat("点赞", album.likes, if (album.liked == true) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
-            status.likes)
+            status.likes, like)
         Stat("图片", album.photos, JasmineGlyph.Photo, status.photos)
     }
 }
