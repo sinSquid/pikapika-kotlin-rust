@@ -424,7 +424,6 @@ class MainActivity : ComponentActivity() {
                             onClose = { showNetwork = false },
                             loadDirectory = { RouteDirectory.decode(preferences.load(RouteDirectory.key), saved) },
                             saveDirectory = { preferences.save(RouteDirectory.key, it.encode()) },
-                            refresh = { gateway(it, useFixtures = false).refreshRoutes() },
                             optimizer = optimizer, recommendation = routeRecommendation,
 
                         ) {

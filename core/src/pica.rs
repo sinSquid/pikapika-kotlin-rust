@@ -517,7 +517,6 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let status = api.probe_network(images)?;
             Ok(json!({"status":status,"milliseconds":start.elapsed().as_millis() as u64}))
         }
-        "refresh_routes" => Ok(json!({"api":["https://picaapi.picacomic.com"],"images":[]})),
         "daily_check_in_status" => {
             let user = api.extra(Extra::Account)?;
             Ok(json!({"signed":user["isPunched"].as_bool().unwrap_or(false)}))

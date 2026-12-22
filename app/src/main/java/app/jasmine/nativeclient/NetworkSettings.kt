@@ -51,6 +51,7 @@ internal enum class NetworkRoute(val title: String, val defaultOrigin: String, v
     Images("图源线路", "https://storage1.picacomic.com", listOf("storage1.picacomic.com", "storage-b.picacomic.com"));
 
     val key: String get() = name.lowercase(Locale.ROOT)
+    val builtInOrigins: List<String> get() = initialHosts.map { "https://$it" }
 }
 
 internal data class NetworkSettings(val api: String = "", val images: String = "", val proxy: String = "",
@@ -120,7 +121,7 @@ internal data class RouteDirectory(
 ) {
     fun official(route: NetworkRoute): List<String> {
         val discovered = if (route == NetworkRoute.Api) api else images
-        return discovered.ifEmpty { route.initialHosts.map { "https://$it" } }
+        return discovered.ifEmpty { route.builtInOrigins }
     }
 
     fun custom(route: NetworkRoute): List<String> = if (route == NetworkRoute.Api) customApi else customImages
@@ -157,19 +158,23 @@ internal data class RouteDirectory(
     }
 }
 
-internal data class RouteRefresh(val api: List<String>, val images: List<String>) {
-    companion object {
-        fun decode(value: JSONObject) = RouteRefresh(value.origins("api"), value.origins("images"))
-    }
-}
-
 private fun JSONObject.origins(key: String): List<String> {
     val values = optJSONArray(key) ?: return emptyList()
     return (0 until values.length()).mapNotNull { httpsOrigin(values.optString(it, "")) }.distinct()
 }
 
-internal data class RouteMeasurement(val milliseconds: Long, val firstByte: Long, val transfer: Long) {
-    val label get() = if (milliseconds < 0) "限流冷却中" else "${milliseconds} ms · 首字节 ${firstByte} / 传输 ${transfer} ms"
+internal data class RouteMeasurement(
+    val milliseconds: Long,
+    val firstByte: Long? = null,
+    val transfer: Long? = null,
+    val status: Int? = null,
+) {
+    val label get() = when {
+        milliseconds < 0 -> "限流冷却中"
+        firstByte != null && transfer != null -> "${milliseconds} ms · 首字节 ${firstByte} / 传输 ${transfer} ms"
+        status != null -> "${milliseconds} ms · HTTP $status"
+        else -> "${milliseconds} ms"
+    }
 }
 internal data class RouteChoice(val settings: NetworkSettings, val samples: Map<Pair<NetworkRoute, String>, RouteMeasurement?>) {
     fun forAutomaticUse(current: NetworkSettings, allowApi: Boolean): NetworkSettings =
@@ -190,10 +195,17 @@ internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineSco
     suspend fun measure(base: NetworkSettings, route: NetworkRoute, host: String): RouteMeasurement? = permits.withPermit {
         try {
             val data = probe(base.withOrigin(route, host), route)
-            if (route == NetworkRoute.Api) ApiRoutes.record(host, "probe", true, data.getLong("milliseconds"), data.getLong("first_byte_ms"))
-            RouteMeasurement(data.getLong("milliseconds"), data.getLong("first_byte_ms"), data.getLong("transfer_ms"))
+            val elapsed = data.getLong("milliseconds")
+            val status = data.optInt("status").takeIf { it > 0 }
+            val firstByte = data.optLong("first_byte_ms", -1).takeIf { it >= 0 }
+            val transfer = data.optLong("transfer_ms", -1).takeIf { it >= 0 }
+            if (status == 429) return@withPermit RouteMeasurement(-1)
+            if (route == NetworkRoute.Api) {
+                ApiRoutes.record(host, "probe", status == null || status < 500, elapsed, firstByte)
+            }
+            RouteMeasurement(elapsed, firstByte, transfer, status)
         } catch (e: CancellationException) { throw e }
-        catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1, 0, 0) else null }
+        catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1) else null }
         catch (_: Exception) { null }
     }
 
@@ -241,7 +253,6 @@ internal fun NetworkDialog(
     onClose: () -> Unit,
     loadDirectory: suspend () -> RouteDirectory,
     saveDirectory: suspend (RouteDirectory) -> Unit,
-    refresh: suspend (NetworkSettings) -> RouteRefresh,
     optimizer: RouteOptimizer,
     recommendation: String?,
     onSave: suspend (NetworkSettings) -> Unit,
@@ -329,17 +340,13 @@ internal fun NetworkDialog(
                 TextButton(enabled = !busy && previous != null, colors = actionColors, onClick = {
                     if (previous == null) return@TextButton
                     runOperation("更新分流") {
-                        val result = refresh(settings)
                         val next = previous.copy(
-                            api = result.api.ifEmpty { previous.api },
-                            images = result.images.ifEmpty { previous.images },
+                            api = NetworkRoute.Api.builtInOrigins,
+                            images = NetworkRoute.Images.builtInOrigins,
                         )
                         if (next != previous) saveDirectory(next)
                         directory = next
-                        val summary = listOf("API" to result.api, "图源" to result.images).joinToString(" · ") { (name, hosts) ->
-                            if (hosts.isEmpty()) "${name}更新失败" else "${name}已更新 ${hosts.size} 条"
-                        }
-                        toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
+                        toast.show("已刷新内置分流 · API ${next.api.size} 条 · 图源 ${next.images.size} 条", ToastTone.Success)
                     }
                 }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
 

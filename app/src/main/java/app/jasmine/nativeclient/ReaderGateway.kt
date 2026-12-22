@@ -209,10 +209,6 @@ internal class ReaderGateway(
         }
     }
 
-    suspend fun refreshRoutes(): RouteRefresh = withContext(Dispatchers.IO) {
-        RouteRefresh.decode(invoke(JSONObject().put("method", "refresh_routes"), includeAccount = false))
-    }
-
     suspend fun weekly(): JSONObject = withContext(background) {
         readRequest(JSONObject().put("method", "weekly_options"))
     }
@@ -677,7 +673,7 @@ internal class ReaderGateway(
         val saved = if (local) null else preferences?.load(RouteDirectory.key)
         val candidates = if (local) listOfNotNull(apiOrigin, fixtureFallback).toMutableList() else
             (listOf(apiOrigin) + RouteDirectory.decode(saved, NetworkSettings()).hosts(NetworkRoute.Api, apiOrigin) +
-                NetworkRoute.Api.initialHosts.map { "https://$it" }).distinct().toMutableList()
+                NetworkRoute.Api.builtInOrigins).distinct().toMutableList()
         val now = SystemClock.elapsedRealtime()
         if ((browseCooldowns[apiOrigin] ?: 0L) > now) throw ApiFailure("http", 429)
         candidates.removeAll { (browseCooldowns[it] ?: 0L) > now }
@@ -817,7 +813,7 @@ internal class ReaderGateway(
 
     private fun perform(request: JSONObject, snapshot: SessionVault.Request?, onTiming: ((JSONObject?) -> Unit)?): JSONObject {
         val origin = when (request.getString("method")) {
-            "probe_route", "refresh_routes", "discussion_login", "publish_comment" -> null
+            "probe_route", "discussion_login", "publish_comment" -> null
             "page", "cover", "avatar" -> request.optString("images").ifEmpty { NetworkRoute.Images.defaultOrigin }
             else -> request.optString("api", apiOrigin)
         }
