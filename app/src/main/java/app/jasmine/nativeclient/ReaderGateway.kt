@@ -12,6 +12,8 @@ import kotlin.random.Random
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.unit.IntSize
@@ -39,8 +41,10 @@ internal data class Album(val id: Long, val title: String, val chapters: List<Ch
     val views: Long? = null, val likes: Long? = null, val photos: Long? = null,
     val commentCount: Long? = null, val liked: Boolean? = null, val likesCount: Long = 0)
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
-internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
-internal data class PageLocation(val file: File, val width: Int, val height: Int) {
+internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap,
+    val fromDisk: Boolean = true)
+internal data class PageLocation(val file: File, val width: Int, val height: Int,
+    val fromDisk: Boolean = true) {
     fun sampleFor(viewportWidth: Int): Int {
         var sample = 1
         while (width / (sample * 2) >= viewportWidth.coerceAtLeast(1)) sample *= 2
@@ -90,22 +94,28 @@ internal class ReaderCache(private val directory: File) {
     private class BitmapStore(private val limit: Int) {
         private val values = LinkedHashMap<Any, Bitmap>(16, 0.75f, true)
         private val preferred = mutableMapOf<Any, Set<Any>>()
+        private val nearby = mutableMapOf<Any, List<Any>>()
         private var bytes = 0L
 
         @Synchronized fun get(key: Any): Bitmap? = values[key]
+        @Synchronized fun hasRoom(size: Long) = size <= limit - bytes
         @Synchronized fun put(key: Any, bitmap: Bitmap) {
             bytes -= values.remove(key)?.allocationByteCount ?: 0
             values[key] = bitmap
             bytes += bitmap.allocationByteCount
             while (bytes > limit && values.isNotEmpty()) {
                 val protectedKeys = preferred.values.flatten().toSet()
-                val victim = values.keys.firstOrNull { it !in protectedKeys } ?: values.keys.first()
+                val nearbyKeys = nearby.values.flatten().toSet()
+                val victim = values.keys.firstOrNull { it !in protectedKeys && it !in nearbyKeys }
+                    ?: values.keys.firstOrNull { it !in protectedKeys }
+                    ?: values.keys.first()
                 bytes -= values.remove(victim)!!.allocationByteCount
             }
         }
         @Synchronized fun remove(key: Any) { bytes -= values.remove(key)?.allocationByteCount ?: 0 }
-        @Synchronized fun keep(owner: Any, keys: Set<Any>) {
+        @Synchronized fun keep(owner: Any, keys: Set<Any>, near: List<Any>) {
             if (keys.isEmpty()) preferred.remove(owner) else preferred[owner] = keys
+            if (near.isEmpty()) nearby.remove(owner) else nearby[owner] = near
         }
         @Synchronized fun evictAll() { values.clear(); bytes = 0 }
     }
@@ -127,14 +137,15 @@ internal class ReaderCache(private val directory: File) {
     }
 
     fun cachedPage(key: Any): Bitmap? = bitmaps.get(key)
+    fun hasRoomForPage(size: Long) = bitmaps.hasRoom(size)
     fun putPage(key: Any, bitmap: Bitmap) { bitmaps.put(key, bitmap) }
     fun removePage(key: Any) { bitmaps.remove(key) }
-    fun keepPages(owner: Any, keys: Set<Any>) { bitmaps.keep(owner, keys) }
+    fun keepPages(owner: Any, keys: Set<Any>, near: List<Any> = emptyList()) { bitmaps.keep(owner, keys, near) }
 
     private val protected = java.util.IdentityHashMap<Any, File>()
     fun protect(owner: Any, path: File) {
         val canonical = path.canonicalFile
-        access.write { synchronized(protected) { protected[owner] = canonical } }
+        access.read { synchronized(protected) { protected[owner] = canonical } }
     }
     fun unprotect(owner: Any) { synchronized(protected) { protected.remove(owner) } }
     suspend fun hasActiveChapter(): Boolean = synchronized(protected) { protected.isNotEmpty() }
@@ -472,14 +483,19 @@ internal class ReaderGateway(
     fun onlinePages(chapter: Chapter, refreshIndex: Int? = null): ChapterPageCache {
         val guard = Any()
         val root = cache.read(session?.uid) { it }
+        val sizes = androidx.compose.runtime.mutableStateMapOf<Int, IntSize>()
+        val main = Handler(Looper.getMainLooper())
         val manifest = chapter.payload
         val chapterPath = "pica/${manifest.getLong("album_id")}/${manifest.getLong("chapter_id")}"
         val quality = manifest.optString("quality", "original")
         cache.protect(guard, root.resolve(chapterPath))
-        return ChapterPageCache(cache,
+        return ChapterPageCache(cache, sizes = sizes,
         onRelease = { cache.unprotect(guard) },
         locate = { index -> cache.read(session?.uid) { directory ->
-            fetch(chapter, index, directory, repair = index == refreshIndex)
+            fetch(chapter, index, directory, repair = index == refreshIndex,
+                size = PageSizeListener { width, height ->
+                    main.post { sizes[index] = IntSize(width, height) }
+                })
         } },
         localPreview = { index ->
             val path = manifest.getJSONArray("pages").getJSONObject(index).getString("path")
@@ -511,7 +527,8 @@ internal class ReaderGateway(
         fetch(chapter, index, root, offline = true, repair = repair)
     }
 
-    private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false, repair: Boolean = false): PageLocation {
+    private fun fetch(chapter: Chapter, index: Int, directory: File, offline: Boolean = false,
+        repair: Boolean = false, size: PageSizeListener? = null): PageLocation {
         val manifest = chapter.payload
         val target = JSONObject()
             .put("album_id", manifest.getLong("album_id"))
@@ -519,8 +536,10 @@ internal class ReaderGateway(
             .put("quality", manifest.optString("quality", "original"))
             .put("media", manifest.getJSONArray("pages").getJSONObject(index))
         val data = invoke(JSONObject().put("method", "page").put("target", target)
-            .put("index", index).put("cache", directory.absolutePath).put("offline", offline).put("refresh", repair))
-        return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"))
+            .put("index", index).put("cache", directory.absolutePath).put("offline", offline)
+            .put("refresh", repair), size = size)
+        return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"),
+            data.getBoolean("cached"))
     }
 
     companion object {
@@ -531,7 +550,7 @@ internal class ReaderGateway(
             val (file, width, height) = location
             val options = BitmapFactory.Options().apply { inSampleSize = location.sampleFor(viewportWidth) }
             val bitmap = BitmapFactory.decodeFile(file.absolutePath, options) ?: throw IOException("invalid image")
-            return ReaderPage(file, width, height, bitmap)
+            return ReaderPage(file, width, height, bitmap, location.fromDisk)
         }
 
         private val browseCooldowns = ConcurrentHashMap<String, Long>()
@@ -743,7 +762,8 @@ internal class ReaderGateway(
         }
     }
 
-    private fun invoke(request: JSONObject, includeAccount: Boolean = true, onTiming: ((JSONObject?) -> Unit)? = null): JSONObject {
+    private fun invoke(request: JSONObject, includeAccount: Boolean = true,
+        onTiming: ((JSONObject?) -> Unit)? = null, size: PageSizeListener? = null): JSONObject {
         if (api != null) request.put("api", api)
         images?.let { request.put("images", it) }
         if (proxy != null) request.put("proxy", proxy)
@@ -754,14 +774,14 @@ internal class ReaderGateway(
             return JSONObject().put("valid", true)
         }
         try {
-            return perform(request, snapshot, onTiming)
+            return perform(request, snapshot, onTiming, size)
         } catch (failure: ApiFailure) {
             if (!failure.loginRejected || snapshot == null) throw failure
             logRejection(failure)
             verifySession(request, snapshot, null)
             val latest = SessionVault.begin(snapshot.owner)
             if (latest.revision != snapshot.revision && request.optString("method") in sessionReadMethods) {
-                return perform(request, latest, onTiming)
+                return perform(request, latest, onTiming, size)
             }
             // The original write was rejected. Leave resubmission to the user.
             throw ApiFailure("session_updated", null)
@@ -811,7 +831,8 @@ internal class ReaderGateway(
         }
     }
 
-    private fun perform(request: JSONObject, snapshot: SessionVault.Request?, onTiming: ((JSONObject?) -> Unit)?): JSONObject {
+    private fun perform(request: JSONObject, snapshot: SessionVault.Request?,
+        onTiming: ((JSONObject?) -> Unit)?, size: PageSizeListener? = null): JSONObject {
         val origin = when (request.getString("method")) {
             "probe_route", "discussion_login", "publish_comment" -> null
             "page", "cover", "avatar" -> request.optString("images").ifEmpty { NetworkRoute.Images.defaultOrigin }
@@ -838,7 +859,7 @@ internal class ReaderGateway(
                 key
             } else null
         } else null
-        val response = NativeCore.request(request.toString()) ?: throw IOException("reader unavailable")
+        val response = NativeCore.request(request.toString(), size) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
         if (snapshot != null) SessionVault.accept(snapshot, parsed)
         onTiming?.invoke(parsed.optJSONObject("timing"))

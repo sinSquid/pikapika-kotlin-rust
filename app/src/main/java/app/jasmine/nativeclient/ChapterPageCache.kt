@@ -8,10 +8,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
 /** Owns the file locations and sampled-image keys for one open chapter. */
@@ -22,11 +22,14 @@ internal class ChapterPageCache(
     private val localPreview: (Int) -> java.io.File?,
     private val decode: (PageLocation, Int) -> ReaderPage,
     private val onRelease: () -> Unit = {},
+    val sizes: MutableMap<Int, androidx.compose.ui.unit.IntSize> = androidx.compose.runtime.mutableStateMapOf(),
     private val invalidate: ((PageLocation) -> Unit)? = null,
 ) {
     private val chapterKey = Any()
     private var released = false
+    private var entryWarmup: Job? = null
     private var preferred = emptySet<ImageKey>()
+    private var nearby = emptyList<ImageKey>()
     private val displayed = ConcurrentHashMap.newKeySet<Int>()
     private data class ImageKey(val chapter: Any, val index: Int, val width: Int)
     private val locations = ConcurrentHashMap<Int, PageLocation>()
@@ -67,13 +70,21 @@ internal class ChapterPageCache(
             if (released) return
             preferred = retained
             preferred.forEach { keys.get(it) }
-            cache.keepPages(chapterKey, retained)
+            cache.keepPages(chapterKey, retained, nearby)
+        }
+    }
+
+    fun keepNear(indices: List<Int>, width: Int) = synchronized(keys) {
+        val next = indices.map { ImageKey(chapterKey, it, width) }
+        if (!released && nearby != next) {
+            nearby = next
+            cache.keepPages(chapterKey, preferred, nearby)
         }
     }
 
     private suspend fun location(index: Int): PageLocation = locations[index]?.takeIf { it.file.isFile }
         ?: shared(index, locating) {
-            locations[index]?.takeIf { it.file.isFile } ?: files.withPermit { locate(index) }.also { locations[index] = it }
+            locations[index]?.takeIf { it.file.isFile } ?: files.withPermit { locate(index) }.also { locations[index] = it.copy(fromDisk = true) }
         }
 
     private suspend fun <K : Any, V> shared(key: K, flights: ConcurrentHashMap<K, CompletableDeferred<V>>,
@@ -104,11 +115,12 @@ internal class ChapterPageCache(
         }
     }
 
-    private suspend fun image(index: Int, width: Int, warming: Boolean = false): ReaderPage {
+    private suspend fun image(index: Int, width: Int, warming: Boolean = false, entryScope: CoroutineScope? = null): ReaderPage {
         peek(index, width)?.let { return it }
         val key = ImageKey(chapterKey, index, width)
         // Resolve before claiming the decode slot so a visible page can take over a warm file.
         val file = location(index)
+        if (entryScope != null) prepareNextFile(entryScope, index + 1)
         return shared(key, decoding) {
             peek(index, width) ?: run {
                 val page = try {
@@ -124,10 +136,11 @@ internal class ChapterPageCache(
                 }
                 synchronized(keys) {
                     val bytes = page.bitmap.allocationByteCount
-                    val protectedBytes = keys.snapshot().filterKeys { it in preferred }.values.sumOf { it.toLong() }
                     if (!released && bytes <= keys.maxSize() &&
-                        (!warming || key in preferred || bytes <= keys.maxSize() - protectedBytes)) {
+                        (!warming || key in nearby ||
+                            (bytes <= keys.maxSize() - keys.size() && cache.hasRoomForPage(bytes.toLong())))) {
                         preferred.forEach { keys.get(it) }
+                        nearby.asReversed().forEach { keys.get(it) }
                         cache.putPage(key, page.bitmap)
                         keys.put(key, bytes)
                     }
@@ -160,49 +173,76 @@ internal class ChapterPageCache(
         android.graphics.BitmapFactory.decodeFile(file.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
+    fun clearPreferred() = synchronized(keys) {
+        if (preferred.isNotEmpty() || nearby.isNotEmpty()) {
+            nearby = emptyList()
+            preferred = emptySet()
+            cache.keepPages(chapterKey, emptySet())
+        }
+    }
+
     fun release() = synchronized(keys) {
+        entryWarmup?.cancel()
         released = true
         keys.evictAll()
         cache.keepPages(chapterKey, emptySet())
         onRelease()
     }
 
+    suspend fun entryPage(index: Int, width: Int, warmup: CoroutineScope?) =
+        withContext(readerIo) { image(index, width, entryScope = warmup) }
+
+    private fun prepareNextFile(scope: CoroutineScope, index: Int) {
+        // The first transfer has finished. Overlap the next file with first-frame decoding.
+        entryWarmup = scope.launch {
+            try {
+                val location = warmFile(index)
+                sizes[index] = androidx.compose.ui.unit.IntSize(location.width, location.height)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* The visible page retains its normal retry path. */ }
+        }
+    }
+
     suspend fun page(index: Int, width: Int): ReaderPage {
         peek(index, width)?.let { return it }
-        foreground.update { it + 1 }
-        try {
-            return withContext(readerIo) { image(index, width) }
-        } finally { foreground.update { it - 1 } }
+        return withContext(readerIo) { image(index, width) }
     }
 
     suspend fun warmFile(index: Int): PageLocation {
-        foreground.first { it == 0 }
         return withContext(preloadIo) { location(index) }
     }
 
     suspend fun warmImage(index: Int, width: Int) {
         if (peek(index, width) != null) return
-        foreground.first { it == 0 }
         withContext(preloadIo) {
             val file = location(index)
             val sample = file.sampleFor(width)
             val estimatedBytes = ((file.width + sample - 1) / sample).toLong() *
                 ((file.height + sample - 1) / sample) * 4
-            val fits = synchronized(keys) {
+            warmDecode.withPermit {
+                if (peek(index, width) != null) return@withPermit
                 val key = ImageKey(chapterKey, index, width)
-                val retained = keys.snapshot().filterKeys { it in preferred }.values.sumOf { it.toLong() }
-                estimatedBytes <= keys.maxSize() && (key in preferred || estimatedBytes <= keys.maxSize() - retained)
+                val fits = synchronized(keys) {
+                    if (released) false
+                    else if (key in nearby) {
+                        val nearer = nearby.takeWhile { it != key }.sumOf { (keys.get(it) ?: 0).toLong() }
+                        estimatedBytes <= keys.maxSize() - nearer
+                    } else {
+                        // Distant pages may use spare space, never evict another prepared page.
+                        estimatedBytes <= keys.maxSize() - keys.size() && cache.hasRoomForPage(estimatedBytes)
+                    }
+                }
+                if (fits) image(index, width, warming = true)
             }
-            if (fits) image(index, width, warming = true)
         }
     }
 
     companion object {
         private val thumbnailIo = Dispatchers.IO.limitedParallelism(1)
         private val readerIo = Dispatchers.IO.limitedParallelism(2)
-        private val foreground = MutableStateFlow(0)
-        private val files = kotlinx.coroutines.sync.Semaphore(3)
+        private val warmDecode = kotlinx.coroutines.sync.Semaphore(1)
+        private val files = kotlinx.coroutines.sync.Semaphore(5)
         private val decodes = kotlinx.coroutines.sync.Semaphore(2)
-        private val preloadIo = Dispatchers.IO.limitedParallelism(2)
+        private val preloadIo = Dispatchers.IO.limitedParallelism(3)
     }
 }

@@ -4,7 +4,7 @@ use crate::reader::{
 };
 use crate::reader::api_timing::RequestTiming;
 use jni::JNIEnv;
-use jni::objects::{JObject, JString};
+use jni::objects::{JObject, JString, JValue};
 use jni::sys::jstring;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -286,13 +286,13 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
     response.map_err(|_| "invalid reader response".into())
 }
 
-fn response_for(input: &str) -> Value {
+fn response_for(input: &str, on_size: &mut dyn FnMut(u32, u32)) -> Value {
     if input.len() > 1024 * 1024 {
         return json!({"error": "request too large"});
     }
     if let Ok(value) = serde_json::from_str::<Value>(input) {
         if let Some(path) = value.get("pica_index").and_then(Value::as_str) {
-            return crate::pica::respond(&value, Path::new(path));
+            return crate::pica::respond_with_size(&value, Path::new(path), on_size);
         }
     }
     let Ok(request) = serde_json::from_str::<Request>(input) else {
@@ -323,6 +323,7 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     mut env: JNIEnv,
     _receiver: JObject,
     request: JString,
+    listener: JObject,
 ) -> jstring {
     let Ok(input) = env
         .get_string(&request)
@@ -330,7 +331,18 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     else {
         return std::ptr::null_mut();
     };
-    let response = std::panic::catch_unwind(|| response_for(&input))
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        response_for(&input, &mut |width, height| {
+            if !listener.is_null() {
+                let _ = env.call_method(
+                    &listener,
+                    "onSize",
+                    "(II)V",
+                    &[JValue::from(width as i32), JValue::from(height as i32)],
+                );
+            }
+        })
+    }))
         .unwrap_or_else(|_| json!({"error": "reader unavailable"}));
     env.new_string(response.to_string())
         .map(JString::into_raw)

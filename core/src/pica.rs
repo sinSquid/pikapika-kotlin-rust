@@ -60,19 +60,31 @@ fn item(request: &Value, key: &str) -> Result<u64> {
         .as_u64()
         .ok_or(Failure::Input("无效作品或章节"))
 }
-fn image_info(source: &Path, file: &Path) -> Result<Value> {
+fn valid_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024
+}
+
+fn image_info(source: &Path, file: &Path, cached: bool) -> Result<Value> {
     let (width, height) = image::ImageReader::open(source)?
         .with_guessed_format()?
         .into_dimensions()
         .map_err(|_| Failure::Input("图片格式无效"))?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
+    if !valid_dimensions(width, height) {
         return Err(Failure::Input("图片尺寸无效"));
     }
-    Ok(json!({"path":file,"width":width,"height":height}))
+    Ok(json!({"path":file,"width":width,"height":height,"cached":cached}))
 }
 
-fn cached_image(r: &Value, file: &Path) -> Result<Option<Value>> {
-    if let Ok(info) = image_info(file, file) {
+fn cached_image(
+    r: &Value,
+    file: &Path,
+    on_size: &mut dyn FnMut(u32, u32),
+) -> Result<Option<Value>> {
+    if let Ok(info) = image_info(file, file, true) {
+        on_size(
+            info["width"].as_u64().unwrap_or_default() as u32,
+            info["height"].as_u64().unwrap_or_default() as u32,
+        );
         return Ok(Some(info));
     }
     if let Some(delay) = r["cache_only_retry_after"].as_str() {
@@ -81,7 +93,53 @@ fn cached_image(r: &Value, file: &Path) -> Result<Option<Value>> {
     Ok(None)
 }
 
-fn save_image(api: &Api, media: &Media, file: &Path, offline: bool) -> Result<Value> {
+struct SizeProbeWriter<'a> {
+    target: &'a mut dyn Write,
+    header: Vec<u8>,
+    next_probe: usize,
+    on_size: &'a mut dyn FnMut(u32, u32),
+}
+
+impl Write for SizeProbeWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.target.write(bytes)?;
+        const LIMIT: usize = 64 * 1024;
+        if self.next_probe > LIMIT {
+            return Ok(written);
+        }
+        self.header
+            .extend_from_slice(&bytes[..written.min(LIMIT - self.header.len())]);
+        if self.header.len() >= self.next_probe {
+            let dimensions = image::ImageReader::new(io::Cursor::new(&self.header))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+                .filter(|&(w, h)| valid_dimensions(w, h));
+            if let Some((width, height)) = dimensions {
+                (self.on_size)(width, height);
+                self.next_probe = usize::MAX;
+            } else if self.header.len() == LIMIT {
+                self.next_probe = usize::MAX;
+            } else {
+                // Partial headers are normal. Avoid parsing every small network chunk.
+                self.next_probe = (self.header.len() * 2).min(LIMIT);
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.target.flush()
+    }
+}
+
+fn save_image(
+    api: &Api,
+    media: &Media,
+    file: &Path,
+    offline: bool,
+    on_size: Option<&mut dyn FnMut(u32, u32)>,
+) -> Result<Value> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let response = api.image_response(media)?;
     if response.status().as_u16() == 429 {
@@ -101,12 +159,24 @@ fn save_image(api: &Api, media: &Media, file: &Path, offline: bool) -> Result<Va
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     {
         let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
-        if io::copy(&mut response.take(LIMIT + 1), &mut writer)? > LIMIT {
+        let mut body = response.take(LIMIT + 1);
+        let written = if let Some(on_size) = on_size {
+            let mut probe = SizeProbeWriter {
+                target: &mut writer,
+                header: Vec::new(),
+                next_probe: 32,
+                on_size,
+            };
+            io::copy(&mut body, &mut probe)?
+        } else {
+            io::copy(&mut body, &mut writer)?
+        };
+        if written > LIMIT {
             return Err(Failure::Input("图片过大"));
         }
         writer.flush()?;
     }
-    let info = image_info(tmp.path(), file)?;
+    let info = image_info(tmp.path(), file, false)?;
     // Network transfers remain concurrent; bound peak memory during full-image validation.
     static VALIDATION: Mutex<()> = Mutex::new(());
     let _validation = VALIDATION
@@ -238,7 +308,7 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
     );
     Ok(data)
 }
-fn dispatch(r: &Value, path: &Path) -> Result<Value> {
+fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result<Value> {
     let method = r["method"].as_str().unwrap_or_default();
     let mut api = client(r)?;
     if let Some(ms) = r["budget_ms"].as_u64() {
@@ -385,7 +455,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
             let key = item(r, "id")?;
             let file = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?)
                 .join(format!("albums/{key}_3x4.jpg"));
-            if let Some(info) = cached_image(r, &file)? {
+            if let Some(info) = cached_image(r, &file, on_size)? {
                 return Ok(info);
             }
             let id = resolve(path, key)?;
@@ -402,7 +472,7 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                     .thumb
                     .ok_or(Failure::Input("暂无封面"))?
             };
-            save_image(&api, &media, &file, false)
+            save_image(&api, &media, &file, false, None)
         }
         "chapter" => {
             let album = item(r, "album")?;
@@ -460,14 +530,14 @@ fn dispatch(r: &Value, path: &Path) -> Result<Value> {
                 root.join(format!("pica/{album}/{chapter_id}/{quality}/{name}"))
             };
             if r["refresh"] != true {
-                if let Some(info) = cached_image(r, &file)? {
+                if let Some(info) = cached_image(r, &file, on_size)? {
                     return Ok(info);
                 }
             } else if let Some(delay) = r["cache_only_retry_after"].as_str() {
                 return Err(Failure::RateLimited(Some(delay.to_owned())));
             }
             let media = serde_json::from_value(chapter["media"].clone())?;
-            save_image(&api, &media, &file, offline)
+            save_image(&api, &media, &file, offline, (!offline).then_some(on_size))
         }
         "comments" => {
             let id = resolve(path, item(r, "album")?)?;
@@ -537,8 +607,8 @@ fn quality_name(quality: Quality) -> &'static str {
         Quality::Original => "original",
     }
 }
-pub fn respond(request: &Value, path: &Path) -> Value {
-    match dispatch(request, path) {
+pub fn respond_with_size(request: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Value {
+    match dispatch(request, path, on_size) {
         Ok(data) => json!({"data":data}),
         Err(Failure::RateLimited(delay)) => json!({
             "error":"图片请求过于频繁",
@@ -568,6 +638,51 @@ pub fn respond(request: &Value, path: &Path) -> Value {
 mod tests {
     use super::*;
 
+    fn respond(request: &Value, path: &Path) -> Value {
+        respond_with_size(request, path, &mut |_, _| {})
+    }
+
+    #[test]
+    fn streaming_page_reports_size_once_before_the_last_chunk() {
+        let mut encoded = io::Cursor::new(Vec::new());
+        image::RgbImage::new(25, 50)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = encoded.into_inner();
+        let mut output = Vec::new();
+        let mut events = Vec::new();
+        {
+            let mut probe = SizeProbeWriter {
+                target: &mut output,
+                header: Vec::new(),
+                next_probe: 32,
+                on_size: &mut |w, h| events.push((w, h)),
+            };
+            probe.write_all(&bytes[..7]).unwrap();
+            probe.write_all(&bytes[7..bytes.len() - 1]).unwrap();
+            assert_eq!(probe.next_probe, usize::MAX);
+            probe.write_all(&bytes[bytes.len() - 1..]).unwrap();
+        }
+        assert_eq!(events, [(25, 50)]);
+        assert_eq!(output, bytes);
+    }
+
+    #[test]
+    fn invalid_image_probes_only_a_bounded_prefix() {
+        let mut sink = io::sink();
+        let mut probe = SizeProbeWriter {
+            target: &mut sink,
+            header: Vec::new(),
+            next_probe: 32,
+            on_size: &mut |_, _| panic!("invalid image reported dimensions"),
+        };
+        probe.write_all(&[0; 65_536]).unwrap();
+        probe.write_all(&[0; 512]).unwrap();
+        assert_eq!(probe.header.len(), 65_536);
+        assert!(!valid_dimensions(0, 1));
+        assert!(!valid_dimensions(1 << 20, 100));
+    }
+
     #[test]
     fn single_page_cache_respects_quality_offline_and_cooldown() {
         let dir = tempfile::tempdir().unwrap();
@@ -595,6 +710,28 @@ mod tests {
         fs::create_dir_all(offline.parent().unwrap()).unwrap();
         fs::copy(file, &offline).unwrap();
         assert_eq!(respond(&request, &index)["data"]["path"], json!(offline));
+    }
+
+    #[test]
+    fn cached_page_reports_dimensions_to_size_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let index = root.join("ids.json");
+        let file = root.join("pica/7/9/original/0.img");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        image::RgbImage::new(4, 5)
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        let request = json!({
+            "method":"page", "cache":root, "index":0,
+            "target":{"album_id":7,"chapter_id":9,"quality":"original"}
+        });
+        let mut sizes = Vec::new();
+        let result = respond_with_size(&request, &index, &mut |width, height| {
+            sizes.push((width, height));
+        });
+        assert_eq!(result["data"]["cached"], true);
+        assert_eq!(sizes, vec![(4, 5)]);
     }
 
     #[test]
