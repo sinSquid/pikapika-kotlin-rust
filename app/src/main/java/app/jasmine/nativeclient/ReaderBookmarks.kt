@@ -46,7 +46,7 @@ internal fun ReaderBookmarks(
     ) {
         if (bookmarks.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无书签", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("暂无书签", color = MaterialTheme.colorScheme.onSurface)
             }
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
@@ -59,9 +59,11 @@ internal fun ReaderBookmarks(
                                 .clickable(enabled = !busy, onClickLabel = "打开书签 $label") { open(entry) },
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            Box(Modifier.fillMaxWidth()) {
-                                Text(label, Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyMedium)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                val digits = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
+                                Text(chapter, Modifier.weight(1f, fill = false), maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, style = digits)
+                                Text(" · 第 ${entry.page + 1} 页", maxLines = 1, style = digits)
                             }
                         }
                         IconButton(

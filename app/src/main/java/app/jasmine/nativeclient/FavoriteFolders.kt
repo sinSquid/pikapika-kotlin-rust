@@ -1,5 +1,12 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.border
+import androidx.compose.foundation.background
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
@@ -15,7 +22,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -125,11 +131,13 @@ internal fun FavoriteFolderManager(
                 }
             },
         ) {
-            OutlinedTextField(name, { name = it.take(120) }, label = { Text("收藏夹名称") },
-                modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy)
+            FolderNameField(name, { name = it }, Modifier.fillMaxWidth(), !busy) {
+                if (!busy && name.isNotBlank()) act("rename", edit.first, name.trim())
+            }
         }
         remove != null -> JasmineDialog(
-            title = "删除「${remove.second}」？", toast = toast, dismissEnabled = !busy,
+            title = "删除收藏夹？", toast = toast, dismissEnabled = !busy, scrollable = true,
+            content = { Text("「${remove.second}」") },
             onDismissRequest = { removing = null },
             actions = { dismiss ->
                 TextButton(enabled = !busy, onClick = dismiss) { Text("取消") }
@@ -149,10 +157,7 @@ internal fun FavoriteFolderManager(
                     val focus = remember { FocusRequester() }
                     LaunchedEffect(focus) { focus.requestFocus() }
                     val submit = { if (name.isNotBlank()) act("add", null, name.trim()) }
-                    OutlinedTextField(name, { name = it.take(120) }, label = { Text("收藏夹名称") },
-                        modifier = Modifier.weight(1f).focusRequester(focus), singleLine = true, enabled = !busy,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { submit() }))
+                    FolderNameField(name, { name = it }, Modifier.weight(1f).focusRequester(focus), !busy, submit)
                     if (busy) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         JasmineLoadingDots("正在保存收藏夹", 24.dp)
                     } else ShelfIconButton(JasmineGlyph.Check, "保存收藏夹", name.isNotBlank(), onClick = submit)
@@ -211,6 +216,7 @@ internal fun FavoriteMoveDialog(
         layout = ModalLayout(width = ModalSize.Fraction(0.85f), height = ModalSize.Fixed(350.dp),
             maxWidth = null, maxHeight = null, contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp)),
         dismissLabel = "关闭收藏夹选择",
+        header = { JasmineDialogTitle("移动到收藏夹") },
         overlay = { JasmineToastHost(toast, abovePanel = true) },
     ) { dismiss ->
         FolderDirectoryStatus(directory, ::refresh)
@@ -257,4 +263,28 @@ private fun FolderDirectoryStatus(directory: FavoriteDirectory, retry: () -> Uni
             JasmineLoadingDots("正在加载收藏夹")
         }
     }
+}
+
+@Composable
+private fun FolderNameField(value: String, change: (String) -> Unit, modifier: Modifier,
+    enabled: Boolean, submit: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val glass = LocalJasmineColors.current.glass
+    val shape = RoundedCornerShape(8.dp)
+    BasicTextField(value, { change(it.take(120)) }, modifier = modifier.heightIn(min = 48.dp)
+        .onFocusChanged { focused = it.isFocused }.semantics { contentDescription = "收藏夹名称" }
+        .background(glass.field, shape)
+        .border(1.dp, if (focused) colors.primary.copy(alpha = glass.focusAlpha)
+            else colors.onSurface.copy(alpha = glass.borderAlpha), shape),
+        singleLine = true, enabled = enabled,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { if (enabled) submit() }),
+        decorationBox = { field ->
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Text("收藏夹名称", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                field()
+            }
+        })
 }

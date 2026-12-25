@@ -186,8 +186,10 @@ internal fun SubscriptionUpdates(
                         cancelling = true
                         scope.launch {
                             try {
-                                if (Subscriptions.cancel(owner, removed)) selected.clear()
-                                else toast.show("取消订阅失败，请重试", ToastTone.Failure)
+                                if (Subscriptions.cancel(owner, removed)) {
+                                    selected.clear()
+                                    toast.show("已取消订阅 ${removed.size} 部作品", ToastTone.Success)
+                                } else toast.show("取消订阅失败，请重试", ToastTone.Failure)
                                 confirm = false
                             } finally {
                                 cancelling = false

@@ -82,6 +82,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.draw.blur
 import androidx.compose.runtime.getValue
@@ -384,7 +385,7 @@ class MainActivity : ComponentActivity() {
                         val downloads = remember(saved) { OfflineDownloads(this, offlineStore, saved, fixtureApi, fixtureImages) }
                         key(currentAccount, manualRouteRevision) {
                             DisposableEffect(reader) { onDispose { reader.releaseCovers() } }
-                            ReaderScreen(reader, progress, offlineStore, downloads, display,
+                            ReaderScreen(reader, progress, offlineStore, downloads, display, saved,
                                 downloadLimit = downloadLimit, onDownloadLimitChanged = { downloadLimit = it },
                                 onReadingChanged = { readerVisible = it },
                                 account = currentAccount, loginStatus = loginStatus,
@@ -572,7 +573,7 @@ private class ReadingEntry(val source: ReadingSource, val page: Int, val openedA
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offlineStore: OfflineStore, downloads: OfflineDownloads,
-    display: DisplaySettings,
+    display: DisplaySettings, network: NetworkSettings,
     downloadLimit: Int, onDownloadLimitChanged: (Int) -> Unit,
     onReadingChanged: (Boolean) -> Unit, account: AccountSession?, loginStatus: LoginStatus,
     preferences: PrivatePreferences, maintenance: CacheMaintenance,
@@ -602,7 +603,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
     var showingPikaShelf by remember { mutableStateOf(false) }
-    var showSubscriptionUpdates by remember { mutableStateOf(false) }
+    var showSubscriptionUpdates by remember(account?.uid) { mutableStateOf(false) }
     LaunchedEffect(account?.uid) { account?.uid?.let { Subscriptions.load(it) } }
     val subscriptions = account?.uid?.let(Subscriptions::entries).orEmpty()
     val unreadChapters = remember(subscriptions) { subscriptions.values.sumOf { it.count } }
@@ -624,6 +625,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     val historyUiState = rememberSaveableStateHolder()
     val historySnapshot = remember(account?.uid) { mutableStateOf<HistorySnapshot?>(null) }
     val offlineShelfUiState = rememberSaveableStateHolder()
+    var showShelfSearch by rememberSaveable(account?.uid) { mutableStateOf(false) }
+    var showDownloadQueue by remember(account?.uid, tab, album?.id, showFavorites, showSubscriptionUpdates) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val toast = remember { JasmineToastState() }
     val savingSettings = remember { mutableStateMapOf<NumberSetting, Boolean>() }
@@ -1063,31 +1066,32 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     }
                                     Box(
                                         Modifier.weight(1f).heightIn(min = CoverFormat.Small.height)
-                                            .clickable(enabled = !busy, role = Role.Button) { resume(saved) }.padding(horizontal = 8.dp)) {
+                                            .clickable(enabled = !busy, role = Role.Button, onClickLabel = "继续阅读") { resume(saved) }.padding(horizontal = 8.dp)) {
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             verticalAlignment = Alignment.CenterVertically) {
                                             Text(saved.albumTitle, Modifier.weight(1f), maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                                            Text("第 ${saved.page + 1} 页", style = MaterialTheme.typography.labelMedium)
+                                            Text("第 ${saved.page + 1} 页", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
                                         }
                                     }
                                 }
                             }
                         }
+                        val compactTabs = with(density) { viewportWidth.toDp() < 400.dp || fontScale > 1.1f }
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = jasmineGutter - 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
                                 Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(if (compactTabs) 2.dp else 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                JasmineTab("离线书架", !showFavorites && !showSubscriptionUpdates, onClick = {
+                                JasmineTab("离线书架", !showFavorites && !showSubscriptionUpdates, compact = compactTabs, onClick = {
                                     showSubscriptionUpdates = false
                                     showFavorites = false
                                 })
-                                JasmineTab("收藏", showFavorites && !showSubscriptionUpdates, onClick = {
+                                JasmineTab("收藏", showFavorites && !showSubscriptionUpdates, compact = compactTabs, onClick = {
                                     showSubscriptionUpdates = false
                                     if (account == null) onAccount()
                                     else if (loginStatus == LoginStatus.Expired) onReauthenticateFavorites()
@@ -1098,12 +1102,21 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 })
                                 if (account != null) {
                                     val label = if (unreadChapters > 0) "订阅更新（$unreadChapters）" else "订阅更新"
-                                    JasmineTab(label, showSubscriptionUpdates, onClick = { showSubscriptionUpdates = true })
+                                    JasmineTab(label, showSubscriptionUpdates, compact = compactTabs, onClick = { showSubscriptionUpdates = true })
                                 }
                             }
                             if (showFavorites && !showSubscriptionUpdates) {
                                 ShelfIconButton(JasmineGlyph.FolderManage, "管理收藏夹", !busy && !favorites.loginRequired) {
                                     manageFolders = true
+                                }
+                            }
+                            if (!showFavorites && !showSubscriptionUpdates) {
+                                ShelfIconButton(JasmineGlyph.Search, if (showShelfSearch) "收起书架搜索" else "搜索离线书架",
+                                    tint = if (showShelfSearch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) {
+                                    showShelfSearch = !showShelfSearch
+                                }
+                                ShelfIconButton(JasmineGlyph.Download, "下载队列", tint = LocalActionIconColors.current.download) {
+                                    showDownloadQueue = true
                                 }
                             }
                             if (account != null) {
@@ -1126,6 +1139,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             val shelfAccount = account?.uid ?: 0L
                             offlineShelfUiState.SaveableStateProvider(shelfAccount) {
                                 OfflineShelf(offlineStore, gateway, shelfAccount, busy, open = ::openOffline,
+                                    showSearch = showShelfSearch, editSearch = { showShelfSearch = true },
+                                    showQueue = showDownloadQueue, closeQueue = { showDownloadQueue = false },
                                     openDetails = { openWork(it) },
                                     retry = { key ->
                                         if (key.account != 0L && (account?.uid != key.account || loginStatus != LoginStatus.Authenticated)) {
@@ -1236,7 +1251,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     SettingsNumberSelect("同时下载章节数", DownloadConcurrency.options, downloadLimit,
                                         !busy, "章", NumberSetting.Downloads in savingSettings) { saveNumber(NumberSetting.Downloads, it) }
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                                    SettingsRow("网络线路", "", JasmineGlyph.Network, !busy, onClick = onNetworkSettings)
+                                    val networkSummary = if (network.periodic) "定时寻优 · ${network.minutes} 分钟"
+                                        else network.origin(NetworkRoute.Api).removePrefix("https://")
+                                    SettingsRow("网络线路", networkSummary, JasmineGlyph.Network, !busy, onClick = onNetworkSettings)
                                 }
                             }
                         }
@@ -2000,7 +2017,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                                 cell(index, sizeModifier, false, page.key in visiblePages, page.key == visiblePages.firstOrNull())
                                 if (page.index == page.part.data.pageCount - 1 && index + 1 < sequence.count) {
                                     Box(Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
-                                        val ink = if (display.backdrop.color.luminance() > .4f) Color.Black else Color.White
+                                        val ink = if (display.backdrop.color.luminance() > .4f) FixedColors.black else FixedColors.white
                                         Text(sequence.page(index + 1).part.title, color = ink.copy(alpha = 0.7f),
                                             fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
@@ -2061,7 +2078,6 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             progressMeasurer.measure(AnnotatedString("$digits/$digits"), style = progressStyle, maxLines = 1).size
         }
         val progressWidth = with(density) { progressSize.width.toDp() + 12.dp }
-        val progressHeight = with(density) { progressSize.height.toDp() + 4.dp }
         if (showControls) {
             JasmineGlass(Modifier.align(Alignment.TopCenter).fillMaxWidth()
                 .onSizeChanged { headerHeight = with(density) { it.height.toDp() } },
@@ -2077,7 +2093,8 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                             JasmineIcon(JasmineGlyph.Back, color = MaterialTheme.colorScheme.onSurface)
                         }
                     }
-                    Box(Modifier.weight(1f).padding(top = 8.dp).heightIn(min = 40.dp),
+                    val titleTop = with(density) { WindowInsets.displayCutout.getTop(this).toDp() }
+                    Box(Modifier.weight(1f).padding(top = maxOf(8.dp, titleTop)).heightIn(min = 40.dp),
                         contentAlignment = Alignment.CenterStart) {
                         Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -2111,8 +2128,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     }
                 Row(Modifier.fillMaxWidth()
                     .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(horizontal = 6.dp)
-                    .padding(bottom = if (display.showPageNumber) (progressHeight + 10.dp - 20.dp).coerceAtLeast(0.dp) else 0.dp),
+                    .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(enabled = interactive && !refreshing, onClick = {
                         if (!refreshing) {

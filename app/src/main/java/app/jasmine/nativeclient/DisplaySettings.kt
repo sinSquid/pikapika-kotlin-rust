@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
@@ -175,22 +176,29 @@ private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, 
 @Composable
 private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (DisplaySettings) -> Unit) {
     val fixed = value.fixedMargin
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("两侧留白", Modifier.weight(1f))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val stacked = maxWidth < 192.dp + 80.dp * LocalDensity.current.fontScale
         val colors = MaterialTheme.colorScheme
-        Box(Modifier.width(192.dp).height(48.dp), contentAlignment = Alignment.Center) {
-            Box(Modifier.fillMaxWidth().height(32.dp).background(colors.surfaceContainerHighest, CircleShape))
-            Row(Modifier.fillMaxSize().selectableGroup()) {
-                listOf("百分比", "固定值").forEachIndexed { index, label ->
-                    val active = fixed == (index == 1)
-                    Box(Modifier.weight(1f).fillMaxHeight().selectable(active, enabled = enabled,
-                        interactionSource = null, indication = null, role = Role.RadioButton,
-                        onClick = { change(value.copy(fixedMargin = index == 1)) }), contentAlignment = Alignment.Center) {
-                        Box(Modifier.fillMaxWidth().height(32.dp)
-                            .background(if (active) colors.primary else Color.Transparent, CircleShape),
-                            contentAlignment = Alignment.Center) {
-                            Text(label, color = if (active) colors.onPrimary else colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelLarge)
+        Column {
+            if (stacked) Text("两侧留白")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (!stacked) Text("两侧留白", Modifier.weight(1f))
+                Box((if (stacked) Modifier.fillMaxWidth() else Modifier.width(192.dp)).height(48.dp),
+                    contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().height(32.dp).background(colors.surfaceContainerHighest, CircleShape))
+                    Row(Modifier.fillMaxSize().selectableGroup()) {
+                        listOf("百分比", "固定值").forEachIndexed { index, label ->
+                            val active = fixed == (index == 1)
+                            Box(Modifier.weight(1f).fillMaxHeight().selectable(active, enabled = enabled,
+                                interactionSource = null, indication = null, role = Role.RadioButton,
+                                onClick = { change(value.copy(fixedMargin = index == 1)) }), contentAlignment = Alignment.Center) {
+                                Box(Modifier.fillMaxWidth().height(32.dp)
+                                    .background(if (active) colors.primary else Color.Transparent, CircleShape),
+                                    contentAlignment = Alignment.Center) {
+                                    Text(label, color = if (active) colors.onPrimary else colors.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
                         }
                     }
                 }
@@ -223,7 +231,8 @@ private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (
             },
             enabled = enabled, modifier = Modifier.weight(1f).height(48.dp)
                 .semantics { contentDescription = "两侧留白"; stateDescription = label })
-        Text(label, Modifier.width(96.dp), style = MaterialTheme.typography.labelMedium,
+        Text(label, Modifier.width(96.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.5f)),
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             textAlign = androidx.compose.ui.text.style.TextAlign.End)
     }
     Row(verticalAlignment = Alignment.CenterVertically) {

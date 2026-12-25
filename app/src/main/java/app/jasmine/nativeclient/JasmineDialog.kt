@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -23,8 +24,8 @@ internal fun JasmineDialogTitle(title: String, modifier: Modifier = Modifier) {
     Text(
         title,
         modifier.semantics { heading() },
-        style = MaterialTheme.typography.titleLarge,
-        fontWeight = FontWeight.SemiBold,
+        style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 24.sp),
+        fontWeight = FontWeight.Medium,
     )
 }
 

@@ -166,6 +166,11 @@ internal fun SettingsExpandArrow(open: Boolean) {
 }
 
 @Composable
+internal fun JasmineRowDivider(start: Dp) {
+    HorizontalDivider(Modifier.padding(start = start), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f))
+}
+
+@Composable
 internal fun JasmineGlass(
     modifier: Modifier = Modifier,
     shape: Shape,
@@ -173,6 +178,7 @@ internal fun JasmineGlass(
     tint: Color = MaterialTheme.colorScheme.surface,
     gradientEnd: Color? = null,
     fillOpacity: Float? = null,
+    framed: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -186,7 +192,7 @@ internal fun JasmineGlass(
         shape = shape,
         color = if (drawGlass) Color.Transparent else tint,
         contentColor = colors.onSurface,
-        border = BorderStroke(1.dp, colors.outlineVariant),
+        border = if (framed) BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.50f)) else null,
     ) {
         if (drawGlass) {
             Box(Modifier.drawWithCache {
@@ -201,12 +207,13 @@ internal fun JasmineGlass(
                     1f to tint.copy(alpha = edge),
                 )
                 val sheen = Brush.verticalGradient(
-                    0f to highlight.copy(alpha = 0.24f),
+                    0f to highlight.copy(alpha = 0.22f),
+                    (rim * 0.14f) to highlight.copy(alpha = 0.07f),
                     rim to highlight.copy(alpha = 0f),
                 )
                 onDrawBehind {
                     drawRect(fill)
-                    drawRect(sheen)
+                    if (framed) drawRect(sheen)
                 }
             }) { content() }
         } else {
@@ -685,17 +692,18 @@ internal fun MainNavigation(
 }
 
 @Composable
-internal fun JasmineTab(label: String, selected: Boolean, onClick: () -> Unit, enabled: Boolean = true) {
+internal fun JasmineTab(label: String, selected: Boolean, onClick: () -> Unit, enabled: Boolean = true,
+    compact: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     Box(
         Modifier.heightIn(min = 48.dp).selectable(selected, enabled = enabled, role = Role.Tab, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, Modifier.padding(horizontal = 10.dp), maxLines = 1,
+        Text(label, Modifier.padding(horizontal = if (compact) 3.dp else 10.dp), maxLines = 1,
             color = if (selected) colors.primary else colors.onSurfaceVariant,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-        if (selected) Box(Modifier.align(Alignment.BottomCenter).width(21.dp).height(2.dp)
+            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
+        if (selected) Box(Modifier.align(Alignment.BottomCenter).width(24.dp).height(3.dp)
             .background(colors.primary, RoundedCornerShape(1.dp)))
     }
 }

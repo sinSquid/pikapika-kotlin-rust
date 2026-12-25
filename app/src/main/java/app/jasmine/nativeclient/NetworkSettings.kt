@@ -1,5 +1,10 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -279,7 +283,7 @@ internal fun NetworkDialog(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                toast.show("操作失败，请重试", ToastTone.Failure)
+                toast.show("${label}失败，请重试", ToastTone.Failure)
             } finally {
                 operation = null
             }
@@ -308,7 +312,7 @@ internal fun NetworkDialog(
         toast.show(
             when (unavailable.size) {
                 0 -> if (choice.settings == starting) "已检测，保留当前线路" else "已选优，保存后生效"
-                1 -> "${unavailable.single()}无可用线路，另一组已选优"
+                1 -> "${unavailable.single()}无可用线路" + if (choice.settings != starting) "，另一组已选优，保存后生效" else "，另一组不变"
                 else -> "两组均无可用线路"
             },
             if (unavailable.isEmpty()) ToastTone.Success else ToastTone.Failure,
@@ -353,6 +357,7 @@ internal fun NetworkDialog(
             }
         },
         actions = { dismiss ->
+            if (settings != saved) Text("待保存", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = colors.primary)
             TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
             SettingsGlassButton("保存", operation == "保存", "正在保存网络设置", !busy, Modifier.width(80.dp)) {
                 runOperation("保存") { onSave(settings) }
@@ -398,7 +403,10 @@ internal fun NetworkDialog(
             val routes = directory
             if (open && routes != null) {
                 val hosts = routes.hosts(route, selected)
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = routeRowHeight * maxVisibleRoutes)) {
+                val listState = androidx.compose.runtime.key(route) {
+                    rememberLazyListState(initialFirstVisibleItemIndex = hosts.indexOf(selected).coerceAtLeast(0))
+                }
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = routeRowHeight * maxVisibleRoutes), state = listState) {
                     items(hosts, key = { it }) { origin ->
                         val key = route to origin
                         val note = when {
@@ -419,13 +427,18 @@ internal fun NetworkDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                RadioButton(selected = origin == selected, onClick = null, enabled = !busy)
+                                Box(Modifier.size(18.dp)) {
+                                    if (origin == selected) JasmineIcon(JasmineGlyph.Check, Modifier.size(18.dp), colors.primary)
+                                }
                                 Column(Modifier.weight(1f)) {
-                                    Text(origin.removePrefix("https://"), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(origin.removePrefix("https://"), maxLines = 1,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (origin == selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        overflow = TextOverflow.MiddleEllipsis)
                                     if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                 }
                             }
-                            TextButton(enabled = !busy && measuring == null, onClick = { measure(route, origin) }) {
+                            TextButton(modifier = Modifier.widthIn(min = 64.dp), enabled = !busy && measuring == null, onClick = { measure(route, origin) }) {
                                 JasmineActionLabel("测速", measuring == key, "正在测速")
                             }
                         }

@@ -52,21 +52,26 @@ internal fun DetailPagedLayout(pagination: @Composable () -> Unit, content: @Com
 }
 
 @Composable
-internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enabled: Boolean = true) {
+internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enabled: Boolean = true,
+    selection: (@Composable () -> Unit)? = null,
+) {
     var selecting by remember { mutableStateOf(false) }
     JasmineGlass(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
         shape = RoundedCornerShape(18.dp),
         fillOpacity = 0.60f,
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextButton(onClick = { onPage(page - 1) }, enabled = enabled && page > 1) { Text("上一页") }
-            OutlinedButton(onClick = { selecting = true }, enabled = enabled && total > 1) { Text("第 $page / $total 页") }
-            TextButton(onClick = { onPage(page + 1) }, enabled = enabled && page < total) { Text("下一页") }
+        androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            selection?.invoke()
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { onPage(page - 1) }, enabled = enabled && page > 1) { Text("上一页") }
+                OutlinedButton(onClick = { selecting = true }, enabled = enabled && total > 1,
+                    contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Text("第 $page / $total 页", maxLines = 1)
+                }
+                TextButton(onClick = { onPage(page + 1) }, enabled = enabled && page < total) { Text("下一页") }
+            }
         }
     }
     if (selecting) {

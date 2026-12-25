@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.platform.LocalDensity
@@ -46,9 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -235,9 +234,9 @@ internal fun Discussion(
                     items(threads) { thread ->
                         Spacer(Modifier.height(5.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        var expanded by remember(thread) { mutableStateOf(false) }
+                        var expanded by rememberSaveable(page, thread.first().id, thread.first().text) { mutableStateOf(false) }
                         for (comment in if (expanded) thread else thread.take(1)) {
-                            var visible by remember(comment) { mutableStateOf(!comment.spoiler) }
+                            var visible by rememberSaveable(page, comment.id, comment.text, comment.spoiler) { mutableStateOf(!comment.spoiler) }
                             Column(Modifier.padding(start = (comment.depth.coerceAtMost(2) * 12).dp, top = 8.dp, bottom = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
@@ -254,16 +253,17 @@ internal fun Discussion(
                                         else JasmineIcon(JasmineGlyph.Account, Modifier.size(16.dp),
                                             MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge,
+                                    Text(comment.user, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (account != null && comment.id != null) {
+                                        TextButton(enabled = !sending, onClick = {
+                                            reply = comment
+                                            scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
+                                        }) { Text("回复") }
+                                    }
                                 }
-                                if (visible) Text(comment.text, modifier = Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
-                                if (account != null && comment.id != null) {
-                                    TextButton(enabled = !sending, onClick = {
-                                        reply = comment
-                                        scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
-                                    }) { Text("回复") }
-                                }
+                                if (visible) Text(comment.text, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
+                                else TextButton(onClick = { visible = true }) { Text("显示剧透") }
                             }
                         }
                         if (thread.size > 1) TextButton(onClick = { expanded = !expanded }) {

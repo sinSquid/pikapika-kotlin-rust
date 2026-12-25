@@ -177,8 +177,8 @@ internal fun AccountDialog(
 }
 
 @Composable
-private fun LoginField(label: String, value: String, change: (String) -> Unit, enabled: Boolean,
-    secret: Boolean, submit: () -> Unit) {
+internal fun LoginField(label: String, value: String, change: (String) -> Unit, enabled: Boolean,
+    secret: Boolean, submit: () -> Unit, leading: JasmineGlyph = if (secret) JasmineGlyph.Lock else JasmineGlyph.Account) {
     val colors = MaterialTheme.colorScheme
     val glassColors = LocalJasmineColors.current.glass
     var focused by remember { mutableStateOf(false) }
@@ -193,7 +193,7 @@ private fun LoginField(label: String, value: String, change: (String) -> Unit, e
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
         .background(glassColors.field, shape)
         .border(1.dp, border, shape).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        JasmineIcon(if (secret) JasmineGlyph.Lock else JasmineGlyph.Account, Modifier.size(18.dp), tint)
+        JasmineIcon(leading, Modifier.size(18.dp), tint)
         key(glassColors.handleStyle) {
             AndroidView(
                 modifier = Modifier.weight(1f).padding(start = 10.dp).heightIn(min = 48.dp),
@@ -240,7 +240,7 @@ private fun LoginField(label: String, value: String, change: (String) -> Unit, e
         Box(Modifier.size(48.dp)) {
             if (secret || value.isNotEmpty()) {
                 val action = when {
-                    !secret -> "清空用户名"
+                    !secret -> "清空$label"
                     revealed -> "隐藏密码"
                     else -> "显示密码"
                 }

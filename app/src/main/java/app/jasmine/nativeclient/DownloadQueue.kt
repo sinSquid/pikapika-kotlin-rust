@@ -59,12 +59,16 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
         header = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 ShelfSelect("下载状态", JasmineGlyph.Download, listOf("全部", "进行中", "已暂停", "失败"),
-                    filter, enabled = !busy, compact = true) { filter = it }
+                    filter, enabled = !busy, compact = true) { filter = it; listState.requestScrollToItem(0) }
                 Spacer(Modifier.weight(1f))
-                ShelfIconButton(if (pauseAll) JasmineGlyph.Pause else JasmineGlyph.Play,
-                    if (pauseAll) "全部暂停" else "全部开始", !busy && (pauseAll || paused.isNotEmpty()),
-                    if (pauseAll) pauseColor else palette.read) {
+                val count = if (pauseAll) active.size else paused.size
+                TextButton(enabled = !busy && count > 0, onClick = {
                     act { if (pauseAll) pause(active.map { it.key }) else resume(paused.map { it.key }) }
+                }) {
+                    JasmineIcon(if (pauseAll) JasmineGlyph.Pause else JasmineGlyph.Play, Modifier.size(16.dp),
+                        if (!busy && count > 0) (if (pauseAll) pauseColor else palette.read) else colors.onSurface.copy(alpha = .38f))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (pauseAll) "全部暂停 · $count" else "全部继续 · $count", style = MaterialTheme.typography.labelLarge)
                 }
             }
         },
@@ -76,10 +80,12 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
             "失败" -> it.state == "failed" || it.state == "account"
             else -> true
         } }
-        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-            val progressWidth = if (maxWidth < 280.dp) 24.dp else 36.dp
+        Box(Modifier.fillMaxWidth().weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), state = listState) {
-                if (visible.isEmpty()) item { Text("暂无任务", Modifier.padding(vertical = 16.dp)) }
+                if (visible.isEmpty()) item {
+                    Text(if (tasks.isEmpty()) "暂无待处理任务" else "没有符合条件的任务",
+                        Modifier.padding(vertical = 16.dp), color = colors.onSurfaceVariant)
+                }
                 for ((index, group) in visible.groupBy { it.key.account to it.key.album }.entries.withIndex()) {
                     val (book, chapters) = group
                     val expanded = book !in collapsed
@@ -103,16 +109,16 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
                                 Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            if (running.isNotEmpty()) ShelfIconButton(JasmineGlyph.Pause, "暂停 $title 的可见任务", !busy, pauseColor) {
+                            if (running.isNotEmpty()) ShelfIconButton(JasmineGlyph.Pause, "暂停 $title 的 ${running.size} 个可见任务", !busy, pauseColor) {
                                 act { pause(running.map { it.key }) }
                             }
-                            if (waiting.isNotEmpty()) ShelfIconButton(JasmineGlyph.Play, "继续 $title 的可见任务", !busy, palette.read) {
+                            if (waiting.isNotEmpty()) ShelfIconButton(JasmineGlyph.Play, "继续 $title 的 ${waiting.size} 个可见任务", !busy, palette.read) {
                                 act { resume(waiting.map { it.key }) }
                             }
-                            if (failed.isNotEmpty()) ShelfIconButton(JasmineGlyph.Refresh, "重试 $title 的可见失败任务", !busy, retryColor) {
+                            if (failed.isNotEmpty()) ShelfIconButton(JasmineGlyph.Refresh, "重试 $title 的 ${failed.size} 个可见失败任务", !busy, retryColor) {
                                 act { resume(failed.map { it.key }) }
                             }
-                            ShelfIconButton(JasmineGlyph.Trash, "取消 $title 的可见任务", !busy, palette.delete) { removing = chapters }
+                            ShelfIconButton(JasmineGlyph.Trash, "取消 $title 的 ${chapters.size} 个可见任务", !busy, palette.delete) { removing = chapters }
                         }
                     }
                     if (expanded) items(chapters, key = { it.key.workName }) { entry ->
@@ -125,21 +131,30 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
                         }
                         val canPause = entry.state == "running" || entry.state == "queued"
                         val canResume = entry.state == "paused"
-                        val pageStatus = if (entry.total > 0) "已下载 ${entry.downloadedPages} / ${entry.total} 页"
-                            else "已下载 ${entry.downloadedPages} 页"
+                        val progressLabel = when {
+                            entry.total > 0 -> "${entry.downloadedPages}/${entry.total} 页"
+                            entry.downloadedPages > 0 -> "已下 ${entry.downloadedPages} 页"
+                            entry.state == "running" -> "准备中"
+                            else -> ""
+                        }
+                        val summary = when (entry.state) {
+                            "account" -> "请切回任务所属账号和线路"
+                            "running" -> progressLabel
+                            else -> listOf(status, progressLabel).filter { it.isNotEmpty() }.joinToString(" · ")
+                        }
                         Row(Modifier.fillMaxWidth().padding(start = 12.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Row(Modifier.weight(1f).semantics(mergeDescendants = true) {
-                                stateDescription = "$status，$pageStatus"
-                            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(entry.chapterTitle, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            Column(Modifier.weight(1f).padding(vertical = 4.dp, horizontal = 2.dp).semantics(mergeDescendants = true) {
+                                stateDescription = "$status，$progressLabel"
+                            }) {
+                                Text(entry.chapterTitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.bodyMedium)
-                                JasmineIcon(stateIcon, Modifier.size(16.dp),
-                                    color = if (entry.state == "failed") retryColor else colors.onSurfaceVariant)
-                                Box(Modifier.width(progressWidth), contentAlignment = Alignment.Center) {
-                                    if (entry.total > 0) LinearProgressIndicator(
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    val tint = if (entry.state == "failed" || entry.state == "account") retryColor else colors.onSurfaceVariant
+                                    JasmineIcon(stateIcon, Modifier.size(14.dp), tint)
+                                    Text(summary, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = tint)
+                                    if (entry.total > 0 && entry.state == "running") LinearProgressIndicator(
                                         progress = { (entry.downloadedPages.toFloat() / entry.total).coerceIn(0f, 1f) },
-                                        modifier = Modifier.fillMaxWidth().height(3.dp),
-                                        drawStopIndicator = {},
+                                        modifier = Modifier.weight(1f).height(3.dp), drawStopIndicator = {},
                                     )
                                 }
                             }
@@ -161,13 +176,13 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
     removing?.let { selected ->
         JasmineDialog("取消未完成下载？", { if(!busy) removing=null }, dismissEnabled=!busy, toast=toast,
             actions={ dismiss ->
-                TextButton(enabled=!busy,onClick=dismiss){Text("返回")}
+                TextButton(enabled=!busy,onClick=dismiss){Text("保留任务")}
                 Button(enabled=!busy,onClick={act {cancel(selected.map{it.key});removing=null}},
-                    colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)) {Text("确认取消")}
+                    colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)) {Text("取消下载")}
             }) {
             val target = if (selected.size == 1) "「${selected.first().chapterTitle}」"
                 else "「${selected.first().albumTitle}」所选的 ${selected.size} 个未完成章节"
-            Text("清理${target}及部分文件。完整下载的章节保留。")
+            Text("取消下载$target，移除已下载的部分文件。完整章节保留。")
         }
     }
 }

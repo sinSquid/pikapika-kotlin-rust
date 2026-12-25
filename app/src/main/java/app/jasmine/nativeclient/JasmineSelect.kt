@@ -98,7 +98,7 @@ internal fun <T> JasmineSelect(
     val optionGap = if (joined) 0.dp else spacing.gap
     val selectMenuHeight = if (joined) optionHeight * 7 + 8.dp
         else optionHeight * 6 + optionGap * 5 + 16.dp
-    val shape = if (joinedBrush == null) RoundedCornerShape(14.dp)
+    val shape = if (joinedBrush == null) RoundedCornerShape(12.dp)
         else RoundedCornerShape(bottomStart = joinedSelectRadius, bottomEnd = joinedSelectRadius)
     var anchorWidth by remember { mutableStateOf(0) }
     val menuWidth = if (joinedBrush == null) width else with(LocalDensity.current) { anchorWidth.toDp() }
@@ -135,7 +135,10 @@ internal fun <T> JasmineSelect(
             }
         } else {
             TextButton(onClick = open, enabled = canOpen) {
-                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(label, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(4.dp))
+                JasmineIcon(JasmineGlyph.Next, Modifier.size(12.dp).rotate(if (expanded ?: localExpanded) -90f else 90f),
+                    color = androidx.compose.material3.LocalContentColor.current)
             }
         }
         val measureMenu = if (onMenuBounds == null) Modifier else Modifier.onGloballyPositioned {
@@ -169,7 +172,7 @@ internal fun <T> JasmineSelect(
                 val active = value == selected
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 6.dp).heightIn(min = optionHeight)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(if (active) colors.primaryContainer.copy(alpha = 0.70f) else Color.Transparent)
                         .selectable(active, role = Role.RadioButton) {
                             setExpanded(false)

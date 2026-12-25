@@ -37,8 +37,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -512,6 +511,9 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
             Row(Modifier.fillMaxWidth().padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(search.query, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val field = catalogSearchFields.firstOrNull { it.first == search.field }?.second
+                if (field != null) Text(field, Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 sortMenu(catalogOrders, pikaCatalogOrder(search.order)) { order ->
                     state.submit(search.copy(order = order))
                 }
@@ -519,7 +521,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
             }
         } else {
             Row(
-                Modifier.fillMaxWidth().height(40.dp).padding(horizontal = jasmineGutter - 6.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 sortMenu(catalogOrders, browse.order) { order ->
@@ -722,47 +724,18 @@ internal fun CatalogGrid(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
-            Card(
-                modifier = Modifier.clickable(
-                    interactionSource = null, indication = null, enabled = canOpen, role = Role.Button,
-                ) {
-                    onOpen(item.id) {
-                        val visibleCovers = mutableMapOf<Long, Bitmap>()
-                        for (visible in state.gridState.layoutInfo.visibleItemsInfo) {
-                            val id = visible.key as? Long ?: continue
-                            boundCovers[id]?.let { visibleCovers[id] = it }
-                        }
-                        gateway.retainCovers(state, visibleCovers)
+            val onImage: (Bitmap?) -> Unit = remember(state, state.query, item.id) {
+                { bitmap -> if (bitmap == null) boundCovers.remove(item.id) else boundCovers[item.id] = bitmap }
+            }
+            CatalogTile(item, gateway, canOpen, openingAlbum == item.id,
+                returnedImage = returned?.images?.get(item.id), onImage = onImage) {
+                onOpen(item.id) {
+                    val visibleCovers = mutableMapOf<Long, Bitmap>()
+                    for (visible in state.gridState.layoutInfo.visibleItemsInfo) {
+                        val id = visible.key as? Long ?: continue
+                        boundCovers[id]?.let { visibleCovers[id] = it }
                     }
-                },
-                shape = RoundedCornerShape(CoverFormat.Grid.radius),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
-            ) {
-                BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
-                    val onImage: (Bitmap?) -> Unit = remember(state, state.query, item.id) {
-                        { bitmap ->
-                            if (bitmap == null) boundCovers.remove(item.id)
-                            else boundCovers[item.id] = bitmap
-                        }
-                    }
-                    BookCover(
-                        item.id, gateway, Modifier.matchParentSize(), fadeIn = true,
-                        size = IntSize(constraints.maxWidth, constraints.maxHeight),
-                        returnedImage = returned?.images?.get(item.id), onImage = onImage,
-                    )
-                    if (openingAlbum == item.id && loadingHasWaited(150)) {
-                        Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center) {
-                            JasmineLoadingDots("正在打开${item.title}", 24.dp, delayMillis = 0)
-                        }
-                    }
-                }
-                Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(item.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    gateway.retainCovers(state, visibleCovers)
                 }
             }
         }
@@ -786,13 +759,13 @@ internal fun CatalogGridSkeleton(
     columns: Int, modifier: Modifier, horizontal: Dp, top: Dp, bottom: Dp,
     description: String = "正在加载作品",
 ) {
-    val titleHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
+    val titleHeight = with(LocalDensity.current) { 18.sp.toDp() }
     JasmineLoadingSurface(description, modifier.fillMaxSize()
         .padding(start = horizontal, end = horizontal, top = top + 4.dp, bottom = bottom + 18.dp)) { brush ->
         val gap = 8.dp.toPx()
         val coverWidth = ((size.width - gap * (columns - 1)) / columns).coerceAtLeast(0f)
         val coverHeight = coverWidth / 0.79f
-        val rowHeight = coverHeight + (23.dp + titleHeight).toPx()
+        val rowHeight = coverHeight + (20.dp + titleHeight).toPx()
         val titleTop = coverHeight + 6.dp.toPx() + (titleHeight.toPx() - 8.dp.toPx()) / 2
         clipRect {
             for (row in 0 until 4) {
@@ -821,5 +794,31 @@ private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit
         state.failed -> JasmineRetryButton("列表", onRetry = { state.fetch() })
         state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else -> TextButton(onClick = { state.fetch() }) { Text("加载下一页") }
+    }
+}
+
+@Composable
+internal fun CatalogTile(
+    item: CatalogItem, gateway: ReaderGateway, enabled: Boolean, opening: Boolean,
+    modifier: Modifier = Modifier, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
+    onOpen: () -> Unit,
+) {
+    Column(modifier.clickable(interactionSource = null, indication = null, enabled = enabled,
+        role = Role.Button, onClickLabel = "查看作品详情", onClick = onOpen)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
+            BookCover(item.id, gateway, Modifier.matchParentSize(), fadeIn = true,
+                size = IntSize(constraints.maxWidth, constraints.maxHeight), returnedImage = returnedImage, onImage = onImage)
+            if (opening && loadingHasWaited(150)) {
+                Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f), RoundedCornerShape(CoverFormat.Grid.radius)),
+                    contentAlignment = Alignment.Center) {
+                    JasmineLoadingDots("正在打开${item.title}", 24.dp, delayMillis = 0)
+                }
+            }
+        }
+        Text(item.title, Modifier.fillMaxWidth().padding(top = 6.dp), style = MaterialTheme.typography.labelLarge,
+            fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (item.author.isNotBlank()) Text(item.author, Modifier.fillMaxWidth().padding(top = 2.dp),
+            style = MaterialTheme.typography.bodySmall, fontSize = 11.sp, lineHeight = 15.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

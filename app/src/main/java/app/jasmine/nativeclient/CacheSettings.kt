@@ -18,6 +18,7 @@ internal class CacheMaintenance(private val cache: ReaderCache, private val pref
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    fun acknowledgeError() { error = null }
     private var last = 0L
     private var retryAt = 0L
 
@@ -85,15 +86,21 @@ internal fun CacheSettings(manager: CacheMaintenance, toast: JasmineToastState) 
         finally { loading = false }
     }
     LaunchedEffect(manager) { update() }
+    LaunchedEffect(manager.error) {
+        if (!cleaning) manager.error?.let {
+            toast.show(it, ToastTone.Failure)
+            manager.acknowledgeError()
+        }
+    }
     SettingsGroup("缓存") {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("可清理缓存", Modifier.weight(1f))
+            Text("可清理阅读缓存", Modifier.weight(1f))
             if (loading) JasmineLoadingDots("正在统计缓存")
             else if (failed) JasmineRetryIcon("重新统计缓存") { scope.launch { update() } }
             else Text(android.text.format.Formatter.formatFileSize(androidx.compose.ui.platform.LocalContext.current, size ?: 0))
             if (cleaning) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { JasmineLoadingDots("正在清理缓存") }
-            else ShelfIconButton(JasmineGlyph.Trash, "手动清理缓存", !loading) {
+            else ShelfIconButton(JasmineGlyph.Trash, "清理阅读缓存，保留离线下载", !loading, LocalActionIconColors.current.delete) {
                 cleaning = true
                 scope.launch {
                     try {
@@ -103,7 +110,7 @@ internal fun CacheSettings(manager: CacheMaintenance, toast: JasmineToastState) 
                             if (result.failed > 0) ToastTone.Failure else ToastTone.Success)
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { toast.show("清理失败，请重试", ToastTone.Failure) }
-                    finally { cleaning = false; update() }
+                    finally { manager.acknowledgeError(); cleaning = false; update() }
                 }
             }
         }
@@ -122,6 +129,5 @@ internal fun CacheSettings(manager: CacheMaintenance, toast: JasmineToastState) 
                 }
             }
         }
-        manager.error?.let { Text(it, Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error) }
     }
 }

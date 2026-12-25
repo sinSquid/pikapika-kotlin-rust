@@ -25,6 +25,7 @@ internal enum class HistoryGroup(val label: String, val records: String, val tab
     Reading("阅读", "阅读进度", "reading_progress"), Viewed("浏览", "浏览记录", "viewed_albums"), Searches("搜索", "搜索记录", "searches")
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, account: Long?, cached: MutableState<HistorySnapshot?>, onAlbum: (Long) -> Unit,
     onSearch: (SearchEntry) -> Unit, onResume: (ReadingPosition) -> Unit, bottomPadding: Dp,
@@ -87,16 +88,21 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                 JasmineTab(group.label, current == group, onClick = { if (selected != group) keepEmpty = null; selected = group }, enabled = !saving)
             }
             Spacer(Modifier.weight(1f))
-            ShelfIconButton(JasmineGlyph.ClearGroup, "清空全部${current.records}", enabled = !saving && current in available) {
-                mutate {
-                    val batch = progress.clearGroup(account, current)
-                    if (batch.rows.isNotEmpty()) onCleared(batch)
+            val clearLabel = "清空${current.records}"
+            TooltipBox(positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                tooltip = { PlainTooltip { Text(clearLabel) } }, state = rememberTooltipState()) {
+                ShelfIconButton(JasmineGlyph.ClearGroup, clearLabel, enabled = !saving && current in available,
+                    tint = LocalActionIconColors.current.delete) {
+                    mutate {
+                        val batch = progress.clearGroup(account, current)
+                        if (batch.rows.isNotEmpty()) onCleared(batch)
+                    }
                 }
             }
         }
         HorizontalDivider()
         if (current !in available) {
-            Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) { Text("暂无${current.records}") }
+            Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) { Text("本类已清空", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             val listState = when (current) {
                 HistoryGroup.Reading -> readingState
@@ -107,7 +113,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
             LazyColumn(state = listState, contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding + 6.dp)) {
                 when (current) {
                     HistoryGroup.Reading -> items(data.positions, key = { "p${it.albumId}" }) { item ->
-                        HistoryRow(!saving, "删除《${item.albumTitle}》的阅读进度", {
+                        HistoryRow(!saving, "删除《${item.albumTitle}》的阅读进度", item != data.positions.last(), 56.dp, {
                             mutate { progress.deletePosition(account, item.albumId) }
                         }) {
                             Box(Modifier.width(48.dp).height(CoverFormat.Small.height)
@@ -117,17 +123,17 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                             }
                             Box(
                                 Modifier.weight(1f).heightIn(min = 51.dp)
-                                    .clickable(enabled = !saving, role = Role.Button) { onResume(item) }.padding(horizontal = 8.dp)) {
+                                    .clickable(enabled = !saving, role = Role.Button, onClickLabel = "继续阅读") { onResume(item) }.padding(horizontal = 8.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     HistoryTitle(item.albumTitle, Modifier.weight(1f))
-                                    Text("第 ${item.page + 1} 页", style = MaterialTheme.typography.labelMedium)
+                                    Text("第 ${item.page + 1} 页", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
                                 }
                             }
                         }
                     }
                     HistoryGroup.Viewed -> items(data.albums, key = { "a${it.id}" }) { item ->
-                        HistoryRow(!saving, "删除《${item.title}》的浏览记录", {
+                        HistoryRow(!saving, "删除《${item.title}》的浏览记录", item != data.albums.last(), 56.dp, {
                             mutate { progress.deleteAlbum(account, item.id) }
                         }) {
                             Row(Modifier.weight(1f).clickable(enabled = !saving) { onAlbum(item.id) }.padding(start = 4.dp),
@@ -141,7 +147,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
                         val field = catalogSearchFields.firstOrNull { it.first == item.field }?.second.orEmpty()
                         val order = catalogOrders.firstOrNull { it.first == pikaCatalogOrder(item.order) }?.second.orEmpty()
                         val conditions = listOf(field, order).filter { it.isNotBlank() }.joinToString(" · ")
-                        HistoryRow(!saving, "删除搜索 ${item.query} $conditions", {
+                        HistoryRow(!saving, "删除搜索 ${item.query} $conditions", item != data.searches.last(), 0.dp, {
                             mutate { progress.deleteSearch(account, item) }
                         }) {
                             Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(enabled = !saving) { onSearch(item) },
@@ -174,10 +180,13 @@ private fun HistoryTitle(title: String, modifier: Modifier) {
 }
 
 @Composable
-private fun HistoryRow(enabled: Boolean, deleteLabel: String, onDelete: () -> Unit, content: @Composable RowScope.() -> Unit) {
+private fun HistoryRow(
+    enabled: Boolean, deleteLabel: String, divider: Boolean, textInset: Dp,
+    onDelete: () -> Unit, content: @Composable RowScope.() -> Unit,
+) {
     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         content()
         ShelfIconButton(JasmineGlyph.Trash, deleteLabel, enabled, tint = LocalActionIconColors.current.delete, onClick = onDelete)
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    if (divider) JasmineRowDivider(start = textInset)
 }
