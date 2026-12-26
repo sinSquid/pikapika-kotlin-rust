@@ -50,7 +50,7 @@ internal fun PikaShelf(owner: Long, close: () -> Unit, search: (String) -> Unit)
         scrollable = true,
         actions = { dismiss -> TextButton(onClick = dismiss) { Text("关闭") } },
     ) {
-        Text("收藏标签")
+        if (tags.length() == 0) Text("在漫画详情长按标签即可收藏")
         tags.keys().asSequence().toList().sorted().forEach { tag ->
             Row {
                 TextButton(

@@ -67,6 +67,28 @@ internal object ReadQueue {
 }
 
 internal class PublicCache(private val root: File) {
+    private var freeEntries: Int? = null
+    private val versions = mutableMapOf<File, Long>()
+    private val invalidFiles = mutableSetOf<File>()
+
+    @Synchronized fun version(file: File): Long = versions[file] ?: 0L
+
+    @Synchronized fun invalidate(file: File) {
+        versions[file] = version(file) + 1
+        AtomicFile(file).delete()
+        if (file.exists()) invalidFiles.add(file)
+    }
+
+    @Synchronized fun readVersioned(file: File, version: Long): JSONObject? =
+        if (version(file) == version && file !in invalidFiles) read(file) else null
+
+    @Synchronized fun writeVersioned(file: File, version: Long, value: JSONObject): Boolean {
+        if (version(file) != version) return false
+        write(file, value)
+        invalidFiles.remove(file)
+        return true
+    }
+
     fun file(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
         return root.resolve(android.util.Base64.encodeToString(digest, 11))
@@ -80,6 +102,7 @@ internal class PublicCache(private val root: File) {
         val copy = JSONObject(value.toString())
         copy.remove("favorite")
         copy.remove("liked")
+        val replacing = file.exists()
         val target = AtomicFile(file)
         val stream = target.startWrite()
         try {
@@ -89,7 +112,21 @@ internal class PublicCache(private val root: File) {
             target.failWrite(stream)
             throw e
         }
+        val available = freeEntries
+        if (available != null) {
+            if (replacing) return
+            if (available > 0) {
+                freeEntries = available - 1
+                return
+            }
+        }
         val files = root.listFiles() ?: return
-        if (files.size > 256) files.sortedBy { it.lastModified() }.take(files.size - 224).forEach { it.delete() }
+        var remaining = files.size
+        if (remaining > 256) {
+            val oldest = files.asSequence().filter { it != file && !it.name.endsWith(".new") && !it.name.endsWith(".bak") }
+                .map { it to it.lastModified() }.sortedBy { it.second }.take(remaining - 224)
+            for ((candidate, _) in oldest) if (candidate.delete()) remaining--
+        }
+        freeEntries = (256 - remaining).coerceAtLeast(0)
     }
 }

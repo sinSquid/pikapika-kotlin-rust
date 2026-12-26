@@ -68,10 +68,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private data class CommentLine(val id: Long?, val user: String, val username: String, val avatar: String, val text: String, val depth: Int, val spoiler: Boolean)
+private class CommentLine(
+    val id: Long, val user: String, val avatar: JSONObject?, val text: String,
+    val spoiler: Boolean, val liked: Boolean?, val likes: Int?, val children: Int?,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -82,12 +88,16 @@ internal fun Discussion(
     listState: androidx.compose.foundation.lazy.LazyListState, tabsIndex: Int, overview: LazyListScope.() -> Unit,
 ) {
 
-    var rows by remember(album) { mutableStateOf<List<CommentLine>>(emptyList()) }
+    val pageRows = remember(gateway, album) { androidx.compose.runtime.mutableStateMapOf<Int, List<CommentLine>>() }
+    val rows = pageRows[page].orEmpty()
     var attempt by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<CommentLine?>(null) }
+    var replyThread by remember { mutableStateOf<Long?>(null) }
+    var reopenThread by remember { mutableStateOf<Long?>(null) }
+    var replyPage by remember { mutableIntStateOf(1) }
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     var focusReply by remember { mutableStateOf(false) }
@@ -101,11 +111,13 @@ internal fun Discussion(
         onPostingChanged(true)
         scope.launch {
             try {
-                gateway.publishComment(album, draft, reply?.id)
+                val target = reply
+                val sourcePage = if (target == null) 1 else replyPage
+                gateway.publishComment(album, draft, target?.id, sourcePage)
                 draft = ""
+                reopenThread = if (target != null) replyThread else null
                 reply = null
-                rows = emptyList()
-                onPage(1)
+                onPage(sourcePage)
                 attempt++
                 toast.show("已提交评论", ToastTone.Success)
             } catch (canceled: CancellationException) { throw canceled }
@@ -120,40 +132,30 @@ internal fun Discussion(
         loading = true
         failed = false
         try {
-            fun display(data: JSONObject) {
-                val list = data.optJSONArray("list")
-                val number = list?.length() ?: 0
-                rows = buildList {
-                    for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+            val version = gateway.commentVersion(album, page)
+            suspend fun display(data: JSONObject) {
+                val (number, parsed) = withContext(Dispatchers.Default) {
+                    val parsed = parseComments(data)
+                    parsed.size to parsed
                 }
+                if (gateway.commentVersion(album, page) != version) return
+                pageRows[page] = parsed
                 val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
                 val observedPageSize = if (page == 1 && number > 0) number else pageSize
-                val lastPage = total?.let { pageCountFor(it, observedPageSize) }
+                val lastPage = data.optInt("pages").takeIf { it > 0 } ?: total?.let { pageCountFor(it, observedPageSize) }
                     ?: (page + if (number == observedPageSize) 1 else 0)
                 onPageInfo(observedPageSize, lastPage)
                 if (page > lastPage) onPage(lastPage)
             }
             display(gateway.comments(album, page))
             loading = false
-            gateway.refreshedComments(album, page)?.let(::display)
+            gateway.refreshedComments(album, page)?.let { display(it) }
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
             failed = true
         } finally {
             loading = false
-        }
-    }
-    val threads = remember(rows) {
-        buildList<List<CommentLine>> {
-            var start = 0
-            for (index in 1 until rows.size) {
-                if (rows[index].depth == 0) {
-                    add(rows.subList(start, index))
-                    start = index
-                }
-            }
-            if (rows.isNotEmpty()) add(rows.subList(start, rows.size))
         }
     }
     DetailPagedLayout(pagination = {
@@ -213,12 +215,15 @@ internal fun Discussion(
                     }
                 }
             }
+            if (failed && pageRows.containsKey(page)) item {
+                JasmineRetryIcon("评论刷新失败，点击重试") { attempt++ }
+            }
             when {
-                loading -> item {
+                loading && !pageRows.containsKey(page) -> item {
                     Spacer(Modifier.height(5.dp))
                     DiscussionSkeleton()
                 }
-                failed -> item {
+                failed && !pageRows.containsKey(page) -> item {
                     Spacer(Modifier.height(5.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
@@ -227,48 +232,21 @@ internal fun Discussion(
                         JasmineRetryIcon("评论列表加载失败，点击重试") { attempt++ }
                     }
                 }
-                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(top = 29.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
+                rows.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(top = 29.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
                     Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 else -> {
-                    items(threads) { thread ->
+                    items(rows, key = { "comment:${it.id}" }) { parent ->
                         Spacer(Modifier.height(5.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        var expanded by rememberSaveable(page, thread.first().id, thread.first().text) { mutableStateOf(false) }
-                        for (comment in if (expanded) thread else thread.take(1)) {
-                            var visible by rememberSaveable(page, comment.id, comment.text, comment.spoiler) { mutableStateOf(!comment.spoiler) }
-                            Column(Modifier.padding(start = (comment.depth.coerceAtMost(2) * 12).dp, top = 8.dp, bottom = 8.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
-                                        if (comment.avatar.isNotBlank()) {
-                                            value = try { gateway.avatar(comment.avatar) }
-                                            catch (canceled: CancellationException) { throw canceled }
-                                            catch (_: Exception) { null }
-                                        }
-                                    }
-                                    Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant),
-                                        contentAlignment = Alignment.Center) {
-                                        if (avatar != null) Image(requireNotNull(avatar).asImageBitmap(), null,
-                                            Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                                        else JasmineIcon(JasmineGlyph.Account, Modifier.size(16.dp),
-                                            MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Text(comment.user, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (account != null && comment.id != null) {
-                                        TextButton(enabled = !sending, onClick = {
-                                            reply = comment
-                                            scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
-                                        }) { Text("回复") }
-                                    }
-                                }
-                                if (visible) Text(comment.text, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
-                                else TextButton(onClick = { visible = true }) { Text("显示剧透") }
-                            }
-                        }
-                        if (thread.size > 1) TextButton(onClick = { expanded = !expanded }) {
-                            Text(if (expanded) "收起回复" else "查看 ${thread.size - 1} 条回复")
-                        }
+                        CommentThread(parent, gateway, album, page, attempt, account != null, sending, toast,
+                            reopenThread == parent.id, onExpanded = { reopenThread = null },
+                            onRefresh = { attempt++ }, onReply = { target ->
+                                reply = target
+                                replyThread = parent.id
+                                replyPage = page
+                                scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
+                            })
                     }
                 }
             }
@@ -276,16 +254,153 @@ internal fun Discussion(
     }
 }
 
-private fun addComments(item: JSONObject, rows: MutableList<CommentLine>, depth: Int) {
-    if (depth > 5) return
-    val rawText = item.optString("content", "")
-    rows += CommentLine(item.optString("CID").toLongOrNull(), item.optString("nickname").ifBlank { item.optString("username") }, item.optString("username"), item.optString("photo"),
-        Html.fromHtml(rawText, Html.FROM_HTML_MODE_LEGACY).toString().trim(), depth,
-        item.optString("spoiler") == "2" || item.optBoolean("is_spoiler"))
-    val replies = item.optJSONArray("replys") ?: return
-    for (index in 0 until replies.length()) replies.optJSONObject(index)?.let { addComments(it, rows, depth + 1) }
+internal fun validateCommentList(data: JSONObject) {
+    val list = data.getJSONArray("list")
+    val ids = mutableSetOf<Long>()
+    for (index in 0 until list.length()) {
+        val row = list.getJSONObject(index)
+        val id = row.optString("CID").toLongOrNull()
+        if (id == null || !ids.add(id) || row.opt("content") !is String) throw JSONException("Invalid comment")
+    }
 }
 
+private fun parseComments(data: JSONObject): List<CommentLine> {
+    val list = data.getJSONArray("list")
+    return List(list.length()) { index ->
+        val row = list.getJSONObject(index)
+        val avatar = row.optJSONObject("avatar")?.takeIf {
+            it.optString("fileServer").isNotBlank() && it.optString("path").isNotBlank()
+        }
+        CommentLine(row.getLong("CID"), (row.opt("nickname") as? String).orEmpty(), avatar,
+            Html.fromHtml(row.getString("content"), Html.FROM_HTML_MODE_LEGACY).toString().trim(),
+            row.optString("spoiler") == "2" || row.optBoolean("is_spoiler"),
+            row.opt("liked") as? Boolean, row.optInt("likes", -1).takeIf { it >= 0 },
+            row.optInt("children", -1).takeIf { it >= 0 })
+    }
+}
+
+@Composable
+private fun CommentThread(
+    parent: CommentLine, gateway: ReaderGateway, album: Long, sourcePage: Int, revision: Int,
+    signedIn: Boolean, sending: Boolean, toast: JasmineToastState, reopen: Boolean, onExpanded: () -> Unit,
+    onRefresh: () -> Unit, onReply: (CommentLine) -> Unit,
+) {
+    var expanded by rememberSaveable(parent.id) { mutableStateOf(false) }
+    var page by rememberSaveable(parent.id) { mutableIntStateOf(1) }
+    var replies by remember(parent.id) { mutableStateOf(emptyList<CommentLine>()) }
+    var pages by remember(parent.id) { mutableIntStateOf(1) }
+    var retry by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(reopen) {
+        if (reopen) {
+            expanded = true
+            onExpanded()
+        }
+    }
+    LaunchedEffect(gateway, parent.id, page, revision, expanded, retry) {
+        if (!expanded) return@LaunchedEffect
+        loading = true
+        failed = false
+        try {
+            val data = gateway.commentReplies(album, parent.id, page)
+            val parsed = withContext(Dispatchers.Default) { parseComments(data) }
+            pages = data.optInt("pages", 1).coerceAtLeast(1)
+            if (page > pages) page = pages else replies = parsed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        } finally {
+            loading = false
+        }
+    }
+    CommentItem(parent, gateway, album, sourcePage, signedIn, sending, toast, onRefresh, onReply)
+    if (expanded || (parent.children ?: 0) > 0) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text(if (expanded) "收起回复" else "查看 ${parent.children} 条回复")
+        }
+    }
+    if (expanded) Column(Modifier.padding(start = 12.dp)) {
+        for (child in replies) androidx.compose.runtime.key(child.id) {
+            CommentItem(child, gateway, album, sourcePage, signedIn, sending, toast, { retry++ }, onReply)
+        }
+        when {
+            loading -> JasmineLoadingDots("正在加载回复")
+            failed -> JasmineRetryIcon("回复加载失败，点击重试") { retry++ }
+            pages > 1 -> Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(enabled = page > 1, onClick = { replies = emptyList(); page-- }) { Text("上一页") }
+                Text("$page / $pages")
+                TextButton(enabled = page < pages, onClick = { replies = emptyList(); page++ }) { Text("下一页") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentItem(
+    comment: CommentLine, gateway: ReaderGateway, album: Long, page: Int, signedIn: Boolean,
+    sending: Boolean, toast: JasmineToastState, refresh: () -> Unit, onReply: (CommentLine) -> Unit,
+) {
+    var visible by rememberSaveable(comment.id, comment.spoiler) { mutableStateOf(!comment.spoiler) }
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var uncertain by remember(comment) { mutableStateOf(false) }
+    var liked by remember(comment) { mutableStateOf(comment.liked) }
+    var count by remember(comment) { mutableStateOf(comment.likes) }
+    Column(Modifier.padding(vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val avatar by produceState<Bitmap?>(null, gateway, comment.avatar?.optString("path")) {
+                value = try { comment.avatar?.let { gateway.avatar(it) } }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            }
+            Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center) {
+                if (avatar != null) Image(requireNotNull(avatar).asImageBitmap(), null,
+                    Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                else JasmineIcon(JasmineGlyph.Account, Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(comment.user, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (signedIn && liked != null) TextButton(enabled = !busy && !sending,
+                modifier = Modifier.semantics {
+                    contentDescription = if (uncertain) "刷新评论点赞状态" else if (liked == true) "取消评论点赞" else "点赞评论"
+                }, onClick = {
+                if (busy) return@TextButton
+                if (uncertain) {
+                    refresh()
+                    return@TextButton
+                }
+                busy = true
+                scope.launch {
+                    try {
+                        val updated = gateway.likeComment(album, comment.id, page)
+                        if (updated != liked) count = count?.let { (it + if (updated) 1 else -1).coerceAtLeast(0) }
+                        liked = updated
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        uncertain = true
+                        toast.show("评论点赞结果未确认，正在刷新", ToastTone.Failure)
+                        refresh()
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) {
+                if (uncertain) Text("刷新") else {
+                    JasmineIcon(if (liked == true) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+                        Modifier.size(18.dp), if (liked == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    count?.let { Text(" $it") }
+                }
+            }
+            if (signedIn) TextButton(enabled = !sending, onClick = { onReply(comment) }) { Text("回复") }
+        }
+        if (visible) Text(comment.text, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
+        else TextButton(onClick = { visible = true }) { Text("显示剧透") }
+    }
+}
 
 @Composable
 private fun DiscussionSkeleton() {

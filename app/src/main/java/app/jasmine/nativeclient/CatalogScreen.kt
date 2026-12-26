@@ -46,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import android.database.sqlite.SQLiteException
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -153,6 +154,11 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         private set
     private var page = 1
     private var received = 0L
+    private var repeatPages = 0
+    private val pages = linkedMapOf<Int, CatalogPage>()
+    private val itemIndex = mutableMapOf<Long, CatalogItem>()
+
+    fun item(id: Long): CatalogItem? = itemIndex[id]
     private var generation = 0
     private var job: Job? = null
     private val inFlightBrowse = mutableMapOf<Pair<CatalogQuery.Browse, Int>, Deferred<Result<CatalogPage>>>()
@@ -211,14 +217,66 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         return if (operation == "add") folders.firstOrNull { it.first > 0 && it.first !in previous && it.second == name }?.first else null
     }
 
-    private data class SavedBrowse(val query: CatalogQuery.Browse, val items: List<CatalogItem>,
-        val page: Int, val received: Long, val hasMore: Boolean, val failed: Boolean,
-        val cooldown: Long, val index: Int, val offset: Int)
+    private data class SavedBrowse(val query: CatalogQuery.Browse, val pages: Map<Int, CatalogPage>,
+        val failed: Boolean, val cooldown: Long, val index: Int, val offset: Int)
     private var savedBrowse: SavedBrowse? = null
+
+    private fun resetPages() {
+        loadedItems.clear()
+        loadedIds.clear()
+        itemIndex.clear()
+        pages.clear()
+        page = 1
+        received = 0
+        repeatPages = 0
+        hasMore = true
+    }
+
+    private fun appendPage(number: Int, result: CatalogPage) {
+        pages[number] = result
+        val added = result.items.filter { loadedIds.add(it.id) }
+        loadedItems.addAll(added)
+        added.forEach { itemIndex[it.id] = it }
+        received += result.items.size
+        repeatPages = if (added.isEmpty() && result.items.isNotEmpty()) repeatPages + 1 else 0
+        hasMore = hasNextCatalogPage(result, received, repeatPages, query is CatalogQuery.Favorites)
+        page = number + 1
+    }
+
+    private fun replacePage(number: Int, result: CatalogPage) {
+        if (pages[number] == null || pages[number] == result) return
+        val index = gridState.firstVisibleItemIndex
+        val offset = gridState.firstVisibleItemScrollOffset
+        val anchor = loadedItems.getOrNull(index)?.id
+        val updated = pages.toMutableMap().apply { put(number, result) }
+        resetPages()
+        for ((key, data) in updated) {
+            if (!hasMore) break
+            appendPage(key, data)
+        }
+        // The grid preserves a surviving keyed item. Clamp the fallback to the remaining results.
+        if (anchor != null && anchor !in loadedIds) {
+            gridState.requestScrollToItem(index.coerceAtMost(loadedItems.lastIndex.coerceAtLeast(0)), offset)
+        }
+    }
+
+    private fun watchRefresh(request: CatalogQuery, number: Int, requestGeneration: Int) {
+        if (request is CatalogQuery.Favorites) return
+        scope.launch {
+            try {
+                val fresh = gateway.refreshedList(request, number) ?: return@launch
+                if (requestGeneration == generation) replacePage(number, fresh)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                // The visible page is still valid.
+            }
+        }
+    }
 
     fun exitSearch() {
         val saved = savedBrowse
-        if (saved == null || saved.query != browseQuery || saved.items.isEmpty()) {
+        if (saved == null || saved.query != browseQuery || saved.pages.isEmpty()) {
             submit(browseQuery)
             return
         }
@@ -226,13 +284,9 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         job?.cancel()
         gateway.releaseCovers(gateway.returnedCovers(this))
         query = saved.query
-        loadedItems.clear()
-        loadedItems.addAll(saved.items)
-        loadedIds.clear()
-        saved.items.mapTo(loadedIds) { it.id }
-        page = saved.page
-        received = saved.received
-        hasMore = saved.hasMore
+        resetPages()
+        saved.pages.forEach { (number, data) -> appendPage(number, data) }
+        saved.pages.keys.forEach { watchRefresh(saved.query, it, generation) }
         failed = saved.failed
         loading = false
         loginRequired = false
@@ -245,7 +299,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         if (filter is CatalogQuery.Browse && filter == query && loading && page == 1) return
         val prior = query
         if (prior is CatalogQuery.Browse && filter is CatalogQuery.Search) {
-            savedBrowse = SavedBrowse(prior, loadedItems.toList(), page, received, hasMore, failed,
+            savedBrowse = SavedBrowse(prior, pages.toMap(), failed,
                 nextScrollFetchAt, gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
         } else if (filter is CatalogQuery.Browse) savedBrowse = null
         gateway.releaseCovers(gateway.returnedCovers(this))
@@ -254,12 +308,8 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         query = filter
         if (filter is CatalogQuery.Browse) browseQuery = filter
         gridState.requestScrollToItem(0)
-        loadedItems.clear()
-        loadedIds.clear()
-        page = 1
-        received = 0
+        resetPages()
         nextScrollFetchAt = 0L
-        hasMore = true
         loading = false
         fetch()
     }
@@ -287,11 +337,32 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         return browsePage(request, page)
     }
 
+    fun refreshRanking() {
+        val request = query as? CatalogQuery.Weekly ?: return
+        if (loading) return
+        if (pages.isEmpty()) {
+            fetch()
+            return
+        }
+        val owner = ++generation
+        job = scope.launch {
+            try {
+                val first = gateway.catalog(request, 1)
+                if (owner != generation) return@launch
+                replacePage(1, first)
+                watchRefresh(request, 1, owner)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                onError("排行榜刷新失败")
+            }
+        }
+    }
+
     fun fetch(fromScroll: Boolean = false) {
         if (loading || !hasMore) return
         val requestGeneration = generation
         val request = query
-        val requestedPage = page
         val folderRevision = gateway.favoriteDirectory.revision
         if (fromScroll && request is CatalogQuery.Browse &&
             (SystemClock.elapsedRealtime() < nextScrollFetchAt || gateway.browseOnCooldown())) return
@@ -300,35 +371,22 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         loginRequired = false
         job = scope.launch {
             try {
-                val result = fetchPage(request, requestedPage)
-                if (generation != requestGeneration) return@launch
-                val newItems = result.items.filter { loadedIds.add(it.id) }
-                loadedItems.addAll(newItems)
-                if (request is CatalogQuery.Favorites && requestedPage == 1 &&
-                    (request.folder == 0L || result.folders.isNotEmpty())) {
-                    gateway.favoriteDirectory.accept(result.folders, folderRevision)
-                }
-                received += result.items.size
-                val hasNewItems = newItems.isNotEmpty() || request is CatalogQuery.Favorites
-                hasMore = result.items.isNotEmpty() && hasNewItems &&
-                    (result.total == null || received < result.total)
-                page++
-                if (request is CatalogQuery.Browse || request is CatalogQuery.Search) scope.launch refresh@ {
-                    val fresh = gateway.refreshedList(request, requestedPage) ?: return@refresh
-                    if (requestGeneration != generation || fresh.items.isEmpty()) return@refresh
-                    if (requestedPage == 1 && page == 2 && !loading && gridState.firstVisibleItemIndex == 0) {
-                        loadedIds.clear()
-                        loadedItems.clear()
-                        loadedItems.addAll(fresh.items.filter { loadedIds.add(it.id) })
-                        received = fresh.items.size.toLong()
-                        hasMore = fresh.total == null || received < fresh.total
-                    } else {
-                        val updates = fresh.items.associateBy { it.id }
-                        loadedItems.indices.forEach { i -> updates[loadedItems[i].id]?.let { loadedItems[i] = it } }
+                do {
+                    val number = page
+                    val result = fetchPage(request, number)
+                    if (generation != requestGeneration || number != page || !hasMore) return@launch
+                    appendPage(number, result)
+                    if (request is CatalogQuery.Favorites && number == 1 &&
+                        (request.folder == 0L || result.folders.isNotEmpty())) {
+                        gateway.favoriteDirectory.accept(result.folders, folderRevision)
                     }
-                }
-                nextScrollFetchAt = 0L
-                if (requestedPage == 1 && request is CatalogQuery.Search) onSearch(request)
+                    watchRefresh(request, number, requestGeneration)
+                    nextScrollFetchAt = 0L
+                    if (number == 1 && request is CatalogQuery.Search) {
+                        try { onSearch(request) }
+                        catch (_: SQLiteException) { onError("搜索记录保存失败") }
+                    }
+                } while (hasMore && repeatPages > 0 && request !is CatalogQuery.Favorites)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: FavoriteLoginRequired) {
@@ -349,6 +407,9 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         }
     }
 }
+
+internal fun hasNextCatalogPage(result: CatalogPage, received: Long, repeatPages: Int, favorites: Boolean): Boolean =
+    result.items.isNotEmpty() && (result.total == null || received < result.total) && (favorites || repeatPages < 3)
 
 internal val catalogOrders = listOf(
     "ua" to "默认", "dd" to "最新", "da" to "最早", "ld" to "最多点赞", "vd" to "最多浏览",
@@ -511,8 +572,8 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
             Row(Modifier.fillMaxWidth().padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(search.query, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val field = catalogSearchFields.firstOrNull { it.first == search.field }?.second
-                if (field != null) Text(field, Modifier.padding(start = 8.dp),
+                val field = searchFieldLabel(search.field)
+                if (field.isNotEmpty()) Text(field, Modifier.padding(start = 8.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 sortMenu(catalogOrders, pikaCatalogOrder(search.order)) { order ->
                     state.submit(search.copy(order = order))

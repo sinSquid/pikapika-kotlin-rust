@@ -2,7 +2,6 @@ package app.jasmine.nativeclient
 
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -14,6 +13,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -100,6 +100,7 @@ private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 @Composable
 internal fun AlbumScreen(
     album: Album,
+    observing: Boolean,
     onRelated: (CatalogItem) -> Unit,
     progress: ReadingProgress,
     toast: JasmineToastState,
@@ -109,9 +110,11 @@ internal fun AlbumScreen(
     onResume: (suspend () -> Unit)?,
     onChapter: suspend (ChapterLink) -> Unit,
     onPostingChanged: (Boolean) -> Unit,
-    onDownload: (List<ChapterLink>) -> Unit,
+    downloading: (Long) -> Boolean,
+    onDownload: (ChapterLink) -> Unit,
     onConfirmedDownload: suspend (List<ChapterLink>) -> Unit,
     favoriteBusy: Boolean,
+    checkingFavorite: Boolean,
     onFavorite: () -> Unit,
     onMove: () -> Unit,
     onSearchTerm: (String, Int) -> Unit,
@@ -160,9 +163,13 @@ internal fun AlbumScreen(
         catch(e: CancellationException) {throw e}
         catch(_: Exception) {toast.show("章节目录保存失败",ToastTone.Failure)}
     }
-    val chapterRecords by produceState(emptyList<ChapterRecord>(),progress,account?.uid,album.id) {
-        ReadingProgress.changes.collect { value=progress.chapters(account?.uid,album.id) }
+    val recordChanges = remember(observing) {
+        if (observing) ReadingProgress.changes else kotlinx.coroutines.flow.emptyFlow()
     }
+    val chapterRead = rememberLocalRead(emptyList<ChapterRecord>(), recordChanges, progress, account?.uid, album.id) {
+        progress.chapters(account?.uid, album.id)
+    }
+    val chapterRecords = chapterRead.value
     var readFilter by rememberSaveable(album.id) { mutableStateOf("全部") }
     var batchMark by remember(album.id) { mutableStateOf(false) }
     val markToast = remember(album.id) { JasmineToastState() }
@@ -335,17 +342,17 @@ internal fun AlbumScreen(
                     val canFavorite = enabled && account != null && album.favorite != null && !favoriteBusy
                     AlbumActionIcon(
                         JasmineGlyph.FolderMove, if (favorite) "移动收藏夹" else "收藏后可移动收藏夹",
-                        canFavorite && favorite, actionColors.moveFavorite, onClick = onMove,
+                        canFavorite && favorite && !checkingFavorite, actionColors.moveFavorite, onClick = onMove,
                     )
                     AlbumActionIcon(
-                        if (favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
-                        if (favorite) "取消收藏" else "收藏", canFavorite,
+                        if (checkingFavorite) JasmineGlyph.Refresh else if (favorite) JasmineGlyph.StarFilled else JasmineGlyph.Star,
+                        if (checkingFavorite) "核对收藏状态" else if (favorite) "取消收藏" else "收藏", canFavorite,
                         if (favorite) LocalJasmineColors.current.status.starred else colors.onSurfaceVariant,
                         waiting = favoriteBusy, onClick = onFavorite,
                     )
 
                 }
-                AlbumTerms(album, enabled && !posting, expandedTerms, { label ->
+                AlbumTerms(album, enabled && !posting, expandedTerms, account?.uid, toast, { label ->
                     expandedTerms = if (label in expandedTerms) expandedTerms - label else expandedTerms + label
                 }, onSearchTerm)
             }
@@ -567,6 +574,9 @@ internal fun AlbumScreen(
                         }
                     }
                 }
+                if (chapterRead.failed) item {
+                    JasmineRetryIcon("章节记录读取失败，点击重试") { chapterRead.retry() }
+                }
                 items(chapters,key={it.id}) { chapter ->
                     Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 1.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -598,7 +608,11 @@ internal fun AlbumScreen(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            AlbumDownloadIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled) { onDownload(listOf(chapter)) }
+                            val submitting = downloading(chapter.id)
+                            AlbumActionIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled && !submitting,
+                                LocalActionIconColors.current.download, waiting = submitting, iconSize = 20.dp) {
+                                onDownload(chapter)
+                            }
                         }
                         if (chapter.id != chapters.last().id) JasmineRowDivider(start = 70.dp)
                     }
@@ -749,25 +763,60 @@ private fun ExpandDetail(label: String, open: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-private fun AlbumTerms(album: Album, enabled: Boolean, expanded: List<String>, toggle: (String) -> Unit,
+private fun AlbumTerms(album: Album, enabled: Boolean, expanded: List<String>, owner: Long?,
+    toast: JasmineToastState, toggle: (String) -> Unit,
     search: (String, Int) -> Unit) {
     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
     val style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp)
     val separator = "    "
+    var selectedTag by remember(owner, album.id) { mutableStateOf<String?>(null) }
+    selectedTag?.let { tag ->
+        JasmineDialog("收藏标签", { selectedTag = null }, actions = { dismiss ->
+            TextButton(onClick = dismiss) { Text("取消") }
+            TextButton(onClick = {
+                if (owner != null) {
+                    val tags = PikaApplication.shelf(owner, "tags")
+                    if (!tags.has(tag)) {
+                        PikaApplication.saveShelf(owner, "tags", tags.put(tag, true))
+                        toast.show("已收藏标签", ToastTone.Success)
+                    } else toast.show("已收藏此标签")
+                }
+                selectedTag = null
+            }) { Text("收藏") }
+        }) { Text(tag) }
+    }
     @Composable
     fun Group(label: String, values: List<String>, field: Int) {
         if (values.isEmpty()) return
         val open = label in expanded
         val terms = remember(values) { values.joinToString(separator) }
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, Modifier.width(36.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(label, Modifier.width(if (label.length > 2) 48.dp else 36.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             BoxWithConstraints(Modifier.weight(1f)) {
-                val overflow = measurer.measure(terms, style, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                val overflow = if (field == 3 && owner != null) {
+                    val gap = with(LocalDensity.current) { 12.dp.roundToPx() }
+                    remember(values, style, measurer, constraints.maxWidth, gap) {
+                        values.distinct().sumOf { measurer.measure(it, style, maxLines = 1).size.width + gap } - gap > constraints.maxWidth
+                    }
+                } else measurer.measure(terms, style, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)).hasVisualOverflow
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
-                        AlbumSearchTerms(values, separator, style, enabled,
-                            maxLines = if (open) Int.MAX_VALUE else 1) { search(it, field) }
+                        if (field == 3 && owner != null) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                maxLines = if (open) Int.MAX_VALUE else 1) {
+                                for (tag in values.distinct()) {
+                                    Text(tag, Modifier.combinedClickable(enabled = enabled, role = Role.Button,
+                                        onClickLabel = "搜索标签", onLongClickLabel = "收藏标签",
+                                        onLongClick = { selectedTag = tag }, onClick = { search(tag, field) }),
+                                        color = MaterialTheme.colorScheme.primary, style = style,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else {
+                            AlbumSearchTerms(values, separator, style, enabled,
+                                maxLines = if (open) Int.MAX_VALUE else 1) { search(it, field) }
+                        }
                     }
                     if (overflow) ExpandDetail(label, open) { toggle(label) }
                 }
@@ -775,6 +824,13 @@ private fun AlbumTerms(album: Album, enabled: Boolean, expanded: List<String>, t
         }
     }
     Group("标签", album.tags, 3)
-    Group("作品", album.works, 1)
-    Group("角色", album.actors, 4)
+    album.chineseTeam?.let { Group("汉化组", listOf(it), 5) }
+    album.creatorId?.let { id ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("上传者", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(album.creatorName?.takeIf { it.isNotBlank() } ?: id, Modifier.padding(start = 8.dp)
+                .clickable(enabled = enabled, role = Role.Button) { search(id, 6) },
+                color = MaterialTheme.colorScheme.primary, style = style)
+        }
+    }
 }

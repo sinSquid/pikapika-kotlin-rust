@@ -92,7 +92,7 @@ internal fun AccountDialog(
     gateway: ReaderGateway,
 ) {
     var username by remember(session, reauthenticate) {
-        mutableStateOf(if (reauthenticate) session?.username.orEmpty() else "")
+        mutableStateOf(if (reauthenticate) session?.payload?.optString("login_account").orEmpty() else "")
     }
     var password by remember { mutableStateOf("") }
     var switching by remember(session, reauthenticate) { mutableStateOf(session == null || reauthenticate) }

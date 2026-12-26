@@ -32,12 +32,13 @@ internal fun PikaDiscover(
     var sending by remember { mutableStateOf(false) }
     var game by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableIntStateOf(1) }
-    var value by remember { mutableStateOf<Any?>(null) }
-    var error by remember { mutableStateOf("") }
+
+
     var retry by remember { mutableIntStateOf(0) }
-    LaunchedEffect(section, game, thread, reply, page, retry) {
-        error = ""
-        value = null
+    val requestKey = listOf(section, game, thread, reply, page, retry, related)
+    var value by remember(gateway, requestKey) { mutableStateOf<Any?>(null) }
+    var error by remember(gateway, requestKey) { mutableStateOf("") }
+    LaunchedEffect(gateway, requestKey) {
         try {
             val action =
                 JSONObject()
@@ -49,7 +50,23 @@ internal fun PikaDiscover(
                 action
                     .put("kind", if (reply == null) "game" else "comment")
                     .put("id", reply ?: game)
-            value = gateway.pica(action)
+            val result = gateway.pica(action)
+            if (section == "random" || section == "recommendations" || section == "collections") {
+                val groups = result as JSONArray
+                fun checkBooks(books: JSONArray) {
+                    for (i in 0 until books.length()) books.getJSONObject(i).getLong("id")
+                }
+                if (section == "collections") {
+                    for (i in 0 until groups.length()) checkBooks(groups.getJSONObject(i).getJSONArray("items"))
+                } else checkBooks(groups)
+            } else {
+                val data = result as JSONObject
+                if (thread || game == null) {
+                    val items = data.getJSONArray("docs")
+                    for (i in 0 until items.length()) items.getJSONObject(i).getString("_id")
+                }
+            }
+            value = result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

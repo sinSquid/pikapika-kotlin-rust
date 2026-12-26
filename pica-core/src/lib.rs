@@ -256,11 +256,15 @@ impl Api {
         )
     }
     pub fn probe_network(&self, images: bool) -> Result<u16> {
+        self.probe_origin(images, None)
+    }
+
+    pub fn probe_origin(&self, images: bool, origin: Option<&str>) -> Result<u16> {
         let response = if images {
-            self.images.head("https://storage1.picacomic.com/").send()?
+            self.images.head(origin.unwrap_or("https://storage1.picacomic.com/")).send()?
         } else {
             self.client
-                .get("https://picaapi.picacomic.com/categories")
+                .get(format!("{}/categories", origin.unwrap_or("https://picaapi.picacomic.com").trim_end_matches('/')))
                 .header("accept", "application/vnd.picacomic.com.v1+json")
                 .send()?
         };

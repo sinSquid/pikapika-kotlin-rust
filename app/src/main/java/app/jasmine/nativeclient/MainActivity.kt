@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import kotlin.math.roundToInt
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -383,6 +384,11 @@ class MainActivity : ComponentActivity() {
                         val reader = remember(saved.api, saved.proxy, currentAccount) { gateway(saved, currentAccount) }
                         SideEffect { reader.updateImages(fixtureImages ?: saved.images.ifEmpty { null }) }
                         val downloads = remember(saved) { OfflineDownloads(this, offlineStore, saved, fixtureApi, fixtureImages) }
+                        LaunchedEffect(downloads, currentAccount?.uid) {
+                            try { downloads.recover(currentAccount?.uid ?: 0L) }
+                            catch (canceled: CancellationException) { throw canceled }
+                            catch (_: Exception) { Log.w("JasmineDownload", "Recovery failed") }
+                        }
                         key(currentAccount, manualRouteRevision) {
                             DisposableEffect(reader) { onDispose { reader.releaseCovers() } }
                             ReaderScreen(reader, progress, offlineStore, downloads, display, saved,
@@ -501,7 +507,9 @@ private class ReaderPart(val data: ReadingSource, val cache: ChapterPageCache) {
         is ReadingSource.Offline -> data.chapter.title
     }
     val sizes = cache.sizes
+    var hasVisibleImage by mutableStateOf(false)
     var lastDrawn by mutableStateOf(false)
+    var markedAtEnd = false
     fun size(i: Int) = sizes[i] ?: (data as? ReadingSource.Offline)?.chapter?.files?.getOrNull(i)?.let { IntSize(it.width, it.height) }
 }
 
@@ -598,7 +606,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     val outgoingOpacity = remember { Animatable(1f) }
     val entryLoadingOpacity = remember { Animatable(1f) }
     var recent by remember { mutableStateOf<ReadingPosition?>(null) }
-    var albumPosition by remember { mutableStateOf<ReadingPosition?>(null) }
+    var albumPosition by remember(album?.id) { mutableStateOf<ReadingPosition?>(null) }
+    var recentRetry by remember { mutableIntStateOf(0) }
+    var positionRetry by remember { mutableIntStateOf(0) }
     var job by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
@@ -629,6 +639,13 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var showDownloadQueue by remember(account?.uid, tab, album?.id, showFavorites, showSubscriptionUpdates) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val toast = remember { JasmineToastState() }
+    LaunchedEffect(downloads, showDownloadQueue) {
+        if (showDownloadQueue) {
+            try { downloads.recover(account?.uid ?: 0L) }
+            catch (canceled: CancellationException) { throw canceled }
+            catch (_: Exception) { toast.show("下载队列恢复失败，重新打开队列可重试", ToastTone.Failure) }
+        }
+    }
     val savingSettings = remember { mutableStateMapOf<NumberSetting, Boolean>() }
     fun saveNumber(setting: NumberSetting, value: Int) {
         if (savingSettings.put(setting, true) == true) return
@@ -683,17 +700,21 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     LaunchedEffect(catalog, tab) {
         if (tab == MainTab.Discover) catalog.refreshDirectory()
     }
-    LaunchedEffect(transition == null, tab, account?.uid) {
-        if (transition == null && tab == MainTab.Library) recent = try {
-            progress.recent(account?.uid)
-        } catch (_: SQLiteException) { null }
+    LaunchedEffect(transition == null, tab, account?.uid, recentRetry) {
+        if (transition == null && tab == MainTab.Library) {
+            try { recent = progress.recent(account?.uid) }
+            catch (_: SQLiteException) {
+                toast.show("最近阅读读取失败，点击重试", ToastTone.Failure, actionLabel = "重试") { recentRetry++ }
+            }
+        }
     }
-    LaunchedEffect(album?.id, transition == null, account?.uid) {
+    LaunchedEffect(album?.id, transition == null, account?.uid, positionRetry) {
         val currentAlbum = album
         if (currentAlbum != null && transition == null) {
-            albumPosition = try {
-                progress.forAlbum(account?.uid, currentAlbum.id)
-            } catch (_: SQLiteException) { null }
+            try { albumPosition = progress.forAlbum(account?.uid, currentAlbum.id) }
+            catch (_: SQLiteException) {
+                toast.show("续读记录读取失败，点击重试", ToastTone.Failure, actionLabel = "重试") { positionRetry++ }
+            }
         }
     }
     DisposableEffect(Unit) { onDispose { onReadingChanged(false) } }
@@ -723,7 +744,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
     }
 
+    val pendingFavorites = remember(gateway) { mutableStateMapOf<Long, Boolean>() }
     fun toggleFavorite(albumId: Long) {
+        val current = album?.takeIf { it.id == albumId }?.favorite ?: return
+        val target = pendingFavorites[albumId] ?: !current
         if (loginStatus == LoginStatus.Expired || loginStatus == LoginStatus.Checking) {
             if (loginStatus == LoginStatus.Expired) toast.show("登录已失效，请重新登录")
             return
@@ -734,7 +758,11 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         recentFavoriteTaps[albumId] = now
         scope.launch {
             try {
-                val favorite = gateway.toggleFavorite(albumId)
+                val checking = albumId in pendingFavorites
+                pendingFavorites[albumId] = target
+                val favorite = gateway.setFavorite(albumId, target, verifyOnly = checking)
+                pendingFavorites.remove(albumId)
+                if (favorite != target) toast.show("已核对，当前" + if (favorite) "已收藏" else "未收藏", ToastTone.Failure)
                 album?.takeIf { it.id == albumId }?.let { album = it.copy(favorite = favorite) }
                 favoritesNeedRefresh = true
                 onSessionValidated()
@@ -745,7 +773,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     failure.loginRejected -> "登录已失效，请重新登录"
                     failure.kind == "session_updated" -> "登录状态已确认，请重新点击收藏"
                     failure.rateLimited -> "收藏操作过于频繁，请稍后再试"
-                    failure.kind == "timeout" -> "收藏请求超时，请核对收藏状态"
+                    failure.kind == "timeout" -> "收藏请求超时，再次点击核对状态"
                     failure.kind == "connection" || failure.kind == "network" -> "收藏失败，API 线路连接异常"
                     failure.kind == "response" -> "收藏接口返回异常"
                     failure.kind == "http" && failure.code != null && failure.code in 500L..599L -> "收藏服务暂不可用"
@@ -755,17 +783,26 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             } catch (_: Exception) {
                 toast.show("收藏失败，请重试", ToastTone.Failure)
             } finally {
+                if (albumId in pendingFavorites) favoritesNeedRefresh = true
                 favoriteRequests.remove(albumId)
             }
         }
     }
 
-    fun submitDownload(action: suspend () -> Unit) {
-        load(
-            onFailure = { toast.show("加入下载队列失败，请重试", ToastTone.Failure) },
-        ) {
-            action()
-            toast.show("已加入下载队列", ToastTone.Success)
+    val submitting = remember(gateway) { mutableStateMapOf<DownloadKey, Boolean>() }
+    fun submitDownload(key: DownloadKey, action: suspend () -> Unit) {
+        if (submitting.put(key, true) == true) return
+        scope.launch {
+            try {
+                action()
+                toast.show("已加入下载队列", ToastTone.Success)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toast.show("加入下载队列失败，请重试", ToastTone.Failure)
+            } finally {
+                submitting.remove(key)
+            }
         }
     }
 
@@ -822,7 +859,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             val pages = withContext(Dispatchers.IO) {
                 when (source) {
                     is ReadingSource.Online -> gateway.onlinePages(source.chapter, index.takeIf { refresh })
-                    is ReadingSource.Offline -> gateway.offlinePages(source.chapter) { offlineStore.markCorrupt(source.entry.key) }
+                    is ReadingSource.Offline -> gateway.offlinePages(source.chapter) { offlineStore.flagDamage(source.entry.key, it) }
                 }.also { openedPages = it }
             }
             val warmNext = !refresh && source is ReadingSource.Online && display.preloadCount > 0 &&
@@ -857,9 +894,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
         val target = when {
             activeSource is ReadingSource.Online && source is ReadingSource.Online -> {
-                val name = activeSource.chapter.payload.getJSONArray("pages").optString(index)
+                val name = activeSource.chapter.payload.getJSONArray("pages").getJSONObject(index).getString("path")
                 val names = source.chapter.payload.getJSONArray("pages")
-                (0 until names.length()).firstOrNull { names.optString(it) == name } ?: index
+                (0 until names.length()).firstOrNull { names.getJSONObject(it).getString("path") == name } ?: index
             }
             else -> index
         }.coerceIn(0, source.pageCount - 1)
@@ -872,7 +909,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         } catch (error: Throwable) { next.pages.release(); throw error }
     }
 
-    suspend fun enterReader(resolve: suspend () -> Pair<ReadingSource, Int>) {
+    suspend fun enterReader(
+        resolve: suspend () -> Pair<ReadingSource, Int>,
+    ) {
         if (readerJob?.isActive == true || transition != null || viewportWidth <= 0) return
         val owner = coroutineContext.job
         readerJob = owner
@@ -887,7 +926,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 outgoingOpacity.snapTo(1f)
                 entryLoadingOpacity.snapTo(1f)
                 val (source, page) = resolve()
-                val entry = prepareEntry(source, page, (viewportWidth - entryEdges.first - entryEdges.second).coerceAtLeast(1), openedAt)
+                val width = (viewportWidth - entryEdges.first - entryEdges.second).coerceAtLeast(1)
+                val entry = try {
+                    prepareEntry(source, page, width, openedAt)
+                } catch (error: EntryImageFailure) {
+                    if (source !is ReadingSource.Offline) throw error
+                    withContext(Dispatchers.IO) { offlineStore.flagDamage(source.entry.key) }
+                    throw OfflineUnavailable()
+                }
                 transition = ReaderTransition.Entering
                 readerEntry = entry
                 if (withTimeoutOrNull(2500) { entry.firstFrame.await() } == null) error("Reader did not draw its first page")
@@ -927,17 +973,36 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         throw error
     }
 
-    suspend fun openReadingPosition(saved: ReadingPosition, openedAlbum: Album? = null) {
-        enterReader {
-            val downloaded = withContext(Dispatchers.IO) {
-                offlineStore.find(DownloadKey(account?.uid ?: 0L, saved.albumId, saved.chapterId))
-                    ?.takeIf { it.state == "ready" }
-                    ?.let { ReadingSource.Offline(it, offlineStore.open(it)) }
+    var onlineOffer by remember(gateway) { mutableStateOf<ReadingPosition?>(null) }
+    suspend fun openReadingPosition(saved: ReadingPosition, openedAlbum: Album? = null, onlineOnly: Boolean = false) {
+        try {
+            enterReader {
+                val key = DownloadKey(account?.uid ?: 0L, saved.albumId, saved.chapterId)
+                val downloaded = if (onlineOnly) null else withContext(Dispatchers.IO) {
+                    if (offlineStore.currentState(key) == "damaged") throw OfflineUnavailable()
+                    offlineStore.readyEntry(key)?.let { ReadingSource.Offline(it, offlineStore.open(it)) }
+                }
+                val source = downloaded ?: ReadingSource.Online(openedAlbum ?: gateway.album(saved.albumId),
+                    saved.chapterId, fetchEntryChapter(saved.albumId, saved.chapterId))
+                source to saved.page
             }
-            val source = downloaded ?: ReadingSource.Online(openedAlbum ?: gateway.album(saved.albumId), saved.chapterId,
-                fetchEntryChapter(saved.albumId, saved.chapterId))
-            source to saved.page
+        } catch (_: OfflineUnavailable) {
+            onlineOffer = saved
         }
+    }
+
+    onlineOffer?.let { position ->
+        JasmineDialog("离线章节损坏", { onlineOffer = null }, actions = { dismiss ->
+            TextButton(onClick = dismiss) { Text("取消") }
+            TextButton(onClick = {
+                onlineOffer = null
+                scope.launch {
+                    try { openReadingPosition(position, onlineOnly = true) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { toast.show("在线续读失败", ToastTone.Failure) }
+                }
+            }) { Text("在线续读") }
+        }) { Text("可在离线书架修复本章，或联网从原进度继续阅读。") }
     }
 
     fun resume(saved: ReadingPosition) {
@@ -968,6 +1033,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 }
             } catch (canceled: CancellationException) {
                 throw canceled
+            } catch (_: OfflineUnavailable) {
+                toast.show("离线章节无法打开，请修复后重试", ToastTone.Failure)
             } catch (_: Exception) {
                 toast.show("打开离线阅读失败，点击原入口重试", ToastTone.Failure)
             } finally {
@@ -978,14 +1045,15 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     fun openWork(id: Long, beforeOpen: () -> Unit = {}) = load {
         val item = gateway.album(id).let { loaded ->
-            val listed = catalog.items.firstOrNull { it.id == id }
-            val saved = favorites.items.firstOrNull { it.id == id }
+            val listed = catalog.item(id)
+            val saved = favorites.item(id)
             loaded.copy(published = loaded.published ?: listed?.published ?: saved?.published,
                 updated = loaded.updated ?: listed?.updated ?: saved?.updated)
         }
-        progress.viewed(account?.uid, item)
         beforeOpen()
         album = item
+        try { progress.viewed(account?.uid, item) }
+        catch (_: SQLiteException) { toast.show("浏览记录保存失败", ToastTone.Failure) }
     }
 
     suspend fun openChapter(work: Album, target: ChapterLink) {
@@ -1138,14 +1206,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         } else {
                             val shelfAccount = account?.uid ?: 0L
                             offlineShelfUiState.SaveableStateProvider(shelfAccount) {
-                                OfflineShelf(offlineStore, gateway, shelfAccount, busy, open = ::openOffline,
+                                OfflineShelf(offlineStore, gateway, shelfAccount, busy, observing = readerEntry == null, open = ::openOffline,
                                     showSearch = showShelfSearch, editSearch = { showShelfSearch = true },
                                     showQueue = showDownloadQueue, closeQueue = { showDownloadQueue = false },
                                     openDetails = { openWork(it) },
                                     retry = { key ->
                                         if (key.account != 0L && (account?.uid != key.account || loginStatus != LoginStatus.Authenticated)) {
                                             toast.show("请切回任务所属账号和 API 线路后再恢复下载", ToastTone.Failure)
-                                        } else submitDownload { downloads.retry(key) }
+                                        } else submitDownload(key) { downloads.retry(key) }
                                     }, delete = downloads::delete,
                                     bottomPadding = navigationHeight, progress = progress, preferences = preferences, pause = downloads::pause, resume = downloads::resume, cancel = downloads::cancelIncomplete)
                             }
@@ -1173,19 +1241,24 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         val saved = albumPosition?.takeIf { position ->
                             position.albumId == selectedAlbum.id && selectedAlbum.chapters.any { it.id == position.chapterId }
                         }
-                        AlbumScreen(selectedAlbum, onRelated = { item -> load {
+                        AlbumScreen(selectedAlbum, observing = readerEntry == null, onRelated = { item -> load {
                             val target = gateway.album(item.id)
-                            progress.viewed(account?.uid, target)
                             detailStack.add(selectedAlbum)
                             album = target.copy(published = target.published ?: item.published, updated = target.updated ?: item.updated)
+                            try { progress.viewed(account?.uid, target) }
+                            catch (_: SQLiteException) { toast.show("浏览记录保存失败", ToastTone.Failure) }
                         } }, progress = progress, gateway = gateway, toast = toast, enabled = !busy, account = account,
                         onResume = saved?.let { position -> { openReadingPosition(position, selectedAlbum) } },
                         onPostingChanged = { postingComment = it },
-                        onChapter = { openChapter(selectedAlbum, it) }, onDownload = { chapters ->
-                            submitDownload { downloads.enqueue(account?.uid, selectedAlbum, chapters) }
+                        onChapter = { openChapter(selectedAlbum, it) }, downloading = { id ->
+                            DownloadKey(account?.uid ?: 0L, selectedAlbum.id, id) in submitting
+                        }, onDownload = { chapter ->
+                            val key = DownloadKey(account?.uid ?: 0L, selectedAlbum.id, chapter.id)
+                            submitDownload(key) { downloads.enqueue(account?.uid, selectedAlbum, listOf(chapter)) }
                         }, onConfirmedDownload = { chapters ->
                             downloads.enqueue(account?.uid, selectedAlbum, chapters)
-                        }, favoriteBusy = favoriteRequests[selectedAlbum.id] == true, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
+                        }, favoriteBusy = favoriteRequests[selectedAlbum.id] == true,
+                        checkingFavorite = selectedAlbum.id in pendingFavorites, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
                             moveFolders = selectedAlbum.id
                         }, onLikeSynced = { liked, count ->
                             if (album?.id == selectedAlbum.id) album = album?.copy(liked = liked, likesCount = count, likes = count)
@@ -1298,16 +1371,6 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             DisposableEffect(entry) { onDispose { entry.pages.release() } }
             LaunchedEffect(entry, account?.uid) {
                 val drawn = withTimeoutOrNull(2500) { entry.firstFrame.await() } != null
-                if (drawn) account?.uid?.let { owner ->
-                    when(val source=entry.source) {
-                        is ReadingSource.Online -> source.album.chapters.firstOrNull { it.id==source.chapterId }
-                            ?.let { Subscriptions.acknowledge(owner,source.album.id,it.remoteId) }
-                        is ReadingSource.Offline -> {
-                            val manifest=withContext(Dispatchers.IO) { offlineStore.manifest(source.entry.key) }
-                            Subscriptions.acknowledge(owner,source.entry.key.album,manifest?.payload?.optString("remote_id").orEmpty())
-                        }
-                    }
-                }
                 withFrameNanos { }
                 if (awaitingReaderDraw === entry) {
                     awaitingReaderDraw = null
@@ -1327,26 +1390,26 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     when (val source = entry.source) {
                         is ReadingSource.Offline -> {
                             val (download, local) = source
-                            var savedOrder by remember(download.key.account, download.key.album) { mutableStateOf(emptyList<Long>()) }
-                            val siblings by produceState(emptyList<DownloadEntry>(), download.key.account, download.key.album) {
-                                val order = try {
-                                    progress.catalogs(download.key.account, download.key.album)[download.key.album]
-                                        .orEmpty().withIndex().associate { it.value to it.index }
-                                } catch (_: SQLiteException) {
-                                    emptyMap()
+                            val catalogRead = rememberLocalRead(emptyList<Long>(), remember { kotlinx.coroutines.flow.flowOf(Unit) },
+                                download.key.account, download.key.album) {
+                                progress.catalogs(download.key.account, download.key.album)[download.key.album].orEmpty()
+                            }
+                            val savedOrder = catalogRead.value
+                            LaunchedEffect(catalogRead.failed, catalogRead.revision) {
+                                if (catalogRead.failed) toast.show("章节顺序读取失败", ToastTone.Failure, actionLabel = "重试") { catalogRead.retry() }
+                            }
+                            val siblingRead = rememberLocalRead(emptyList<DownloadEntry>(), OfflineStore.changes,
+                                download.key.account, download.key.album) {
+                                withContext(Dispatchers.IO) {
+                                    offlineStore.list(download.key.account, download.key.album).filter { it.state == "ready" }
                                 }
-                                savedOrder = order.keys.toList()
-                                OfflineStore.changes.collect {
-                                    value = try {
-                                        withContext(Dispatchers.IO) {
-                                            offlineStore.list(download.key.account, download.key.album)
-                                                .filter { it.state == "ready" }
-                                                .sortedBy { order[it.key.chapter] ?: Int.MAX_VALUE }
-                                        }
-                                    } catch (_: SQLiteException) {
-                                        emptyList()
-                                    }
-                                }
+                            }
+                            val siblings = remember(savedOrder, siblingRead.value) {
+                                val order = savedOrder.withIndex().associate { it.value to it.index }
+                                siblingRead.value.sortedBy { order[it.key.chapter] ?: Int.MAX_VALUE }
+                            }
+                            LaunchedEffect(siblingRead.failed, siblingRead.revision) {
+                                if (siblingRead.failed) toast.show("离线目录读取失败", ToastTone.Failure, actionLabel = "重试") { siblingRead.retry() }
                             }
                             val chapters = remember(siblings) { siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) } }
                             val directory = remember(savedOrder, chapters) {
@@ -1364,7 +1427,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 loadPart = { link ->
                                     val target = siblings.first { it.key.chapter == link.id }
                                     val localChapter = withContext(Dispatchers.IO) { offlineStore.open(target) }
-                                    ReaderPart(ReadingSource.Offline(target, localChapter), gateway.offlinePages(localChapter) { offlineStore.markCorrupt(target.key) })
+                                    ReaderPart(ReadingSource.Offline(target, localChapter), gateway.offlinePages(localChapter) { offlineStore.flagDamage(target.key, it) })
                                 },
                                 progress = progress, accountId = account?.uid, albumId = download.key.album,
                                 onBookmark = { mark, width ->
@@ -1507,15 +1570,15 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     val window = remember(source) { ChapterWindow(ReaderPart(source.source, source.pages)) }
     DisposableEffect(window) { onDispose { window.dispose() } }
     val part = window.current
-    LaunchedEffect(part, accountId, interactive) {
-        if (!interactive || accountId == null || part.data === source.source) return@LaunchedEffect
+    LaunchedEffect(part, accountId, interactive, part.hasVisibleImage) {
+        if (!interactive || accountId == null || !part.hasVisibleImage) return@LaunchedEffect
+        if (!Subscriptions.load(accountId)) return@LaunchedEffect
+        val generation = Subscriptions.entries(accountId)[albumId]?.generation ?: return@LaunchedEffect
         val remoteId = when (val active = part.data) {
             is ReadingSource.Online -> active.chapter.payload.optString("remote_id")
-            is ReadingSource.Offline -> withContext(Dispatchers.IO) {
-                OfflineStore(PikaApplication.instance).use { it.manifest(active.entry.key)?.payload?.optString("remote_id").orEmpty() }
-            }
+            is ReadingSource.Offline -> active.chapter.remoteId
         }
-        Subscriptions.acknowledge(accountId, albumId, remoteId)
+        Subscriptions.acknowledge(accountId, albumId, remoteId, generation)
     }
     val currentChapterId = part.id
     val title = part.title
@@ -1528,31 +1591,45 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     val bookmarkScope = key(source) { rememberCoroutineScope() }
     val bookmarkToast = remember { JasmineToastState() }
     val lastDrawn = part.lastDrawn
-    LaunchedEffect(source,accountId,showBookmarks) { bookmarks=progress.bookmarks(accountId,albumId) }
+    var bookmarkReadFailed by remember(source, accountId) { mutableStateOf(false) }
+    var bookmarkRevision by remember(source, accountId) { mutableIntStateOf(0) }
+    suspend fun readBookmarks() {
+        try {
+            bookmarks = progress.bookmarks(accountId, albumId)
+            bookmarkReadFailed = false
+        } catch (_: SQLiteException) {
+            bookmarkReadFailed = true
+        }
+    }
+    LaunchedEffect(source, accountId, showBookmarks, bookmarkRevision) { readBookmarks() }
     fun bookmarkAction(action:suspend ()->Unit) {
         if(bookmarkBusy)return
         bookmarkBusy=true
         bookmarkScope.launch {
-            try {action();bookmarks=progress.bookmarks(accountId,albumId)}
+            try { action(); readBookmarks() }
             catch(e:CancellationException){throw e}
             catch(_:Exception){bookmarkToast.show("书签操作失败，请重试",ToastTone.Failure)}
             finally{bookmarkBusy=false}
         }
     }
     var refreshing by remember(source) { mutableStateOf(false) }
-    var pageFraction by remember(source) { mutableFloatStateOf(restoreAnchor?.fraction ?: 0f) }
+    var leadingPage by remember(source, display.layout, display.direction) { mutableStateOf<StripPage?>(null) }
+    var pageFraction by remember(source, display.layout, display.direction) { mutableFloatStateOf(0f) }
     val firstFrame = remember(source) { AtomicBoolean(false) }
     val initialPage = remember(source) { startPage.coerceIn(0, pageCount - 1) }
     var visiblePage by remember(source) { mutableIntStateOf(initialPage) }
     var zoom by remember(source, display.layout, display.direction) { mutableStateOf<ReaderZoom?>(restoreAnchor?.zoom) }
     var showControls by remember { mutableStateOf(restoreAnchor != null) }
     var showChapters by remember(source) { mutableStateOf(false) }
-    suspend fun readEnd(stopped:Boolean) {
-        if(stopped && interactive && lastDrawn && !showBookmarks && !showChapters) {
-            delay(1000)
-            try {progress.mark(accountId,albumId,listOf(currentChapterId),true)}
-            catch(e:CancellationException){throw e}
-            catch(_:Exception){bookmarkToast.show("已读状态保存失败",ToastTone.Failure)}
+    suspend fun readEnd(stopped: Boolean) {
+        val eligible = stopped && interactive && lastDrawn && !showBookmarks && !showChapters && !part.markedAtEnd
+        awaitReadingEnd(eligible) {
+            try {
+                progress.mark(accountId, albumId, listOf(part.id), true)
+                part.markedAtEnd = true
+            } catch (_: SQLiteException) {
+                bookmarkToast.show("已读状态保存失败", ToastTone.Failure)
+            }
         }
     }
     var viewportOrigin by remember { mutableStateOf(Offset.Zero) }
@@ -1580,14 +1657,6 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     BackHandler(enabled = interactive, onBack = ::readerBack)
     fun reportPosition(page: StripPage) {
         if (!interactive || page.part !in window.parts) return
-        val previous = window.current
-        if (previous !== page.part && previous.lastDrawn &&
-            window.parts.indexOf(page.part) > window.parts.indexOf(previous)) {
-            bookmarkScope.launch {
-                try { progress.mark(accountId, albumId, listOf(previous.id), true) }
-                catch (_: SQLiteException) { bookmarkToast.show("已读状态保存失败", ToastTone.Failure) }
-            }
-        }
         window.current = page.part
         visiblePage = page.index
     }
@@ -1852,7 +1921,10 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     zoomPage(page, index, origin, scale, anchor, pan, factor)
                 },
                 onDraw = {
-                    if (visible) cache.displayed(index)
+                    if (visible) {
+                        cache.displayed(index)
+                        if (!owner.hasVisibleImage) owner.hasVisibleImage = true
+                    }
                     if (visible && index == owner.data.pageCount - 1) owner.lastDrawn = true
                     if (visible && !hasDrawnPage) hasDrawnPage = true
                     if (visible && owner === window.origin && index == initialPage && firstFrame.compareAndSet(false, true)) {
@@ -1915,7 +1987,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         }
                     }
                     LaunchedEffect(pages, part, interactive, lastDrawn, showBookmarks, showChapters) {
-                        snapshotFlow { !pages.isScrollInProgress && visiblePage == pageCount - 1 }.collectLatest { readEnd(it) }
+                        snapshotFlow {
+                            !pages.isScrollInProgress && pages.layoutInfo.visiblePagesInfo.any {
+                                it.index == pages.currentPage && it.key == StripPage(part, pageCount - 1).key
+                            }
+                        }.collectLatest { readEnd(it) }
                     }
                     val item: @Composable (Int) -> Unit = { index ->
                         val pageKey = sequence.page(index).key
@@ -1928,8 +2004,9 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     if (vertical) VerticalPager(pages, Modifier.fillMaxSize(), key = pageKey, userScrollEnabled = zoom == null) { item(it) }
                     else HorizontalPager(pages, Modifier.fillMaxSize(), key = pageKey, reverseLayout = reverse, userScrollEnabled = zoom == null) { item(it) }
                 } else {
-                    val initialOffset = if (display.direction == ReaderDirection.Vertical && firstImage != null)
-                        ((restoreAnchor?.fraction ?: 0f) * widthPx * firstImage.height / firstImage.width * stripZoom).toInt() else 0
+                    val initialExtent = if (vertical && firstImage != null)
+                        widthPx.toFloat() * firstImage.height / firstImage.width * stripZoom else widthPx.toFloat()
+                    val initialOffset = ((restoreAnchor?.fraction ?: 0f) * initialExtent).roundToInt()
                     val position = rememberLazyListState(initialFirstVisibleItemIndex = pageAtEntry, initialFirstVisibleItemScrollOffset = initialOffset)
                     val previousWidth = remember { java.util.concurrent.atomic.AtomicInteger(widthPx) }
                     androidx.compose.runtime.SideEffect {
@@ -1973,14 +2050,18 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     }
                     LaunchedEffect(jump, sequence) { jump?.let { position.scrollToItem(sequence.start(part) + it); jump = null } }
                     LaunchedEffect(showChapters, showBookmarks, zoom) { if (showChapters || showBookmarks || zoom != null) position.stopScroll() }
-                    LaunchedEffect(position, part, interactive, lastDrawn, showBookmarks, showChapters) {
+                    val divider = with(density) { 28.dp.roundToPx() }
+                    LaunchedEffect(position, sequence, part, interactive, lastDrawn, showBookmarks, showChapters, divider) {
                         snapshotFlow {
-                            !position.isScrollInProgress && position.layoutInfo.visibleItemsInfo.any {
-                                it.key == StripPage(part, pageCount - 1).key && it.offset + it.size <= position.layoutInfo.viewportEndOffset
+                            val layout = position.layoutInfo
+                            val gap = if (vertical && part !== sequence.parts.last()) divider else 0
+                            !position.isScrollInProgress && layout.visibleItemsInfo.any {
+                                val bottom = it.offset + it.size - gap
+                                it.key == StripPage(part, pageCount - 1).key &&
+                                    bottom > layout.viewportStartOffset && bottom <= layout.viewportEndOffset
                             }
                         }.collectLatest { readEnd(it) }
                     }
-                    val divider = with(density) { 28.dp.roundToPx() }
                     LaunchedEffect(position, sequence, interactive, divider) {
                         snapshotFlow {
                             val layout = position.layoutInfo
@@ -1993,11 +2074,18 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                             val gap = if (vertical && page.index == page.part.data.pageCount - 1 &&
                                 page.part !== sequence.parts.last()) divider else 0
                             val height = (item.size - gap).coerceAtLeast(1)
+                            val first = layout.visibleItemsInfo.firstOrNull { it.offset + it.size > layout.viewportStartOffset }
+                                ?: return@snapshotFlow null
+                            val anchor = sequence.locate(first.key) ?: return@snapshotFlow null
+                            val separator = if (vertical && anchor.index == anchor.part.data.pageCount - 1 &&
+                                anchor.part !== sequence.parts.last()) divider else 0
+                            val fraction = (layout.viewportStartOffset - first.offset).toFloat() / (first.size - separator).coerceAtLeast(1)
                             if (gap > 0 && center >= item.offset + height) null
-                            else page to (-item.offset.toFloat() / height).coerceIn(0f, 1f)
+                            else Triple(page, anchor, fraction.coerceAtLeast(0f))
                         }.collect { value ->
                             if (value != null) {
-                                pageFraction = value.second
+                                leadingPage = value.second
+                                pageFraction = value.third
                                 reportPosition(value.first)
                             }
                         }
@@ -2134,7 +2222,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         if (!refreshing) {
                             refreshing = true
                             bookmarkScope.launch {
-                                try { onRefresh(part.data, visiblePage, sampleWidth, ReaderAnchor(pageFraction, stripZoom, panX, zoom)) }
+                                try {
+                                    val anchor = leadingPage?.takeIf { !pagerMode && zoom == null && it.part in window.parts }
+                                    onRefresh(anchor?.part?.data ?: part.data, anchor?.index ?: visiblePage, sampleWidth,
+                                        ReaderAnchor(if (anchor == null) 0f else pageFraction, stripZoom, panX, zoom))
+                                }
                                 catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { bookmarkToast.show("刷新失败，已保留原画面", ToastTone.Failure) }
                                 finally { refreshing = false }
@@ -2191,6 +2283,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             ReaderBookmarks(bookmarks,
                 chapterNumbers = if (fullCatalog) endCatalog.orEmpty().mapIndexed { index, chapter -> chapter.id to index + 1 }.toMap() else emptyMap(),
                 busy = bookmarkBusy,
+                retry = if (bookmarkReadFailed) ({ bookmarkRevision++ }) else null,
                 close={showBookmarks=false},toast=bookmarkToast,
                 open={mark->
                     bookmarkAction {

@@ -74,7 +74,14 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-internal val catalogSearchFields = listOf(0 to "关键词", 1 to "作品", 2 to "作者", 3 to "标签", 4 to "角色")
+internal val catalogSearchFields = listOf(0 to "关键词", 2 to "作者", 3 to "标签", 5 to "汉化组")
+
+internal fun searchFieldLabel(field: Int): String = when (field) {
+    1 -> "作品（关键词）"
+    4 -> "角色（关键词）"
+    6 -> "上传者"
+    else -> catalogSearchFields.firstOrNull { it.first == field }?.second.orEmpty()
+}
 
 @Composable
 private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
@@ -222,8 +229,8 @@ private fun DiscoverSearchContent(
     onSearch: (CatalogQuery.Search) -> Unit,
     toast: JasmineToastState,
 ) {
-    var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
-    var field by remember(current) { mutableStateOf(current?.field ?: 0) }
+    var input by remember(current) { mutableStateOf(current?.takeUnless { it.field == 6 }?.query.orEmpty()) }
+    var field by remember(current) { mutableStateOf(current?.field?.takeIf { id -> catalogSearchFields.any { it.first == id } } ?: 0) }
     var order by remember(current) { mutableStateOf(pikaCatalogOrder(current?.order)) }
     var history by remember(account) { mutableStateOf(emptyList<SearchEntry>()) }
     var confirmClear by remember(account) { mutableStateOf(false) }

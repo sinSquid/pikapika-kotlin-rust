@@ -3,9 +3,20 @@ package app.jasmine.nativeclient
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.Flow
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 internal data class ReadingPosition(
@@ -38,7 +49,11 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createHistory(db)
-        if (oldVersion < 3) createChapterRecords(db)
+        if (oldVersion < 3) {
+            createChapterRecords(db)
+            db.execSQL("""INSERT INTO chapter_progress(account,album,chapter,page,updated)
+                SELECT account_id,album_id,chapter_id,page,updated_at FROM reading_progress""")
+        }
         if (oldVersion == 3) {
             db.execSQL("ALTER TABLE chapter_catalog ADD COLUMN position INTEGER")
             // Legacy IDs equal order + 1, except for albums with remapped chapters.
@@ -48,7 +63,13 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         }
     }
 
-    companion object { val changes = kotlinx.coroutines.flow.MutableStateFlow(0L) }
+    data class Change(val revision: Long, val account: Long?, val album: Long?, val directory: Boolean)
+    companion object {
+        val changes = kotlinx.coroutines.flow.MutableStateFlow(Change(0, null, null, false))
+        private fun changed(account: Long?, album: Long?, directory: Boolean = false) {
+            changes.update { Change(it.revision + 1, account ?: 0L, album, directory) }
+        }
+    }
 
     private fun createChapterRecords(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE chapter_progress(account INTEGER NOT NULL, album INTEGER NOT NULL,
@@ -70,7 +91,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
                 arrayOf(account ?: 0L, album.id, chapter.id, position))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        changes.update { it + 1 }
+        changed(account, album.id, directory = true)
     }
 
     suspend fun catalogs(account: Long?, album: Long? = null): Map<Long, List<Long>> = withContext(Dispatchers.IO) {
@@ -84,9 +105,10 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         }
     }
 
-    suspend fun recentReadTimes(account: Long?): Map<Long, Long> = withContext(Dispatchers.IO) {
-        readableDatabase.query("reading_progress", arrayOf("album_id", "updated_at"), "account_id=?",
-            arrayOf((account ?: 0L).toString()), null, null, null).use { cursor ->
+    suspend fun recentReadTimes(account: Long?, album: Long? = null): Map<Long, Long> = withContext(Dispatchers.IO) {
+        readableDatabase.query("reading_progress", arrayOf("album_id", "updated_at"),
+            if (album == null) "account_id=?" else "account_id=? AND album_id=?",
+            listOfNotNull(account ?: 0L, album).map { it.toString() }.toTypedArray(), null, null, null).use { cursor ->
             buildMap { while (cursor.moveToNext()) put(cursor.getLong(0), cursor.getLong(1)) }
         }
     }
@@ -104,14 +126,18 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         db.beginTransaction()
         try {
             for (chapter in chapters) {
-                db.execSQL("INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated) VALUES(?,?,?,?)",
-                    arrayOf(account ?: 0L,album,chapter,System.currentTimeMillis()))
+                db.execSQL(
+                    """INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated,page)
+                        VALUES(?,?,?,?,COALESCE((SELECT page FROM reading_progress
+                        WHERE account_id=? AND album_id=? AND chapter_id=?),0))""",
+                    arrayOf<Any>(account ?: 0L, album, chapter, System.currentTimeMillis(), account ?: 0L, album, chapter),
+                )
                 db.execSQL("UPDATE chapter_progress SET is_read=? WHERE account=? AND album=? AND chapter=?",
                     arrayOf(if(read) 1 else 0,account ?: 0L,album,chapter))
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        changes.update { it + 1 }
+        changed(account, album)
     }
 
     suspend fun bookmarks(account: Long?, album: Long): List<PageBookmark> = withContext(Dispatchers.IO) {
@@ -194,7 +220,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         val db = writableDatabase
         val args = arrayOf((account ?: 0L).toString())
         db.beginTransaction()
-        try {
+        val result = try {
             val rows = db.query(group.table, null, "account_id=?", args, null, null, null).use { cursor ->
                 buildList {
                     while (cursor.moveToNext()) add(ContentValues().also {
@@ -206,6 +232,8 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             db.setTransactionSuccessful()
             ClearedGroup(group, rows)
         } finally { db.endTransaction() }
+        if (group == HistoryGroup.Reading) changed(account, null)
+        result
     }
 
     suspend fun restoreGroup(batch: ClearedGroup) = withContext(Dispatchers.IO) {
@@ -215,6 +243,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             for (row in batch.rows) db.insertWithOnConflict(batch.group.table, null, row, SQLiteDatabase.CONFLICT_IGNORE)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (batch.group == HistoryGroup.Reading) batch.rows.firstOrNull()?.getAsLong("account_id")?.let { changed(it, null) }
     }
 
     suspend fun save(account: Long?, position: ReadingPosition) = withContext(Dispatchers.IO) {
@@ -236,11 +265,12 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
                 arrayOf(position.page,System.currentTimeMillis(),account ?: 0L,position.albumId,position.chapterId))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        changes.update { it + 1 }
+        changed(account, position.albumId)
     }
 
     suspend fun deletePosition(account: Long?, album: Long) = withContext(Dispatchers.IO) {
         writableDatabase.delete("reading_progress", "account_id=? AND album_id=?", arrayOf((account ?: 0L).toString(), album.toString()))
+        changed(account, album)
     }
 
     suspend fun recent(account: Long?): ReadingPosition? = withContext(Dispatchers.IO) { positions(account, "1").firstOrNull() }
@@ -274,3 +304,39 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
 
 internal data class ChapterRecord(val album: Long, val chapter: Long, val page: Int, val read: Boolean, val updated: Long)
 internal data class PageBookmark(val chapter: Long, val page: Int, val title: String, val updated: Long = System.currentTimeMillis(), val previewPath: String? = null)
+
+internal class LocalRead<T>(initial: T) {
+    var value by mutableStateOf(initial)
+        private set
+    var failed by mutableStateOf(false)
+        private set
+    var revision by mutableIntStateOf(0)
+        private set
+
+    fun retry() { revision++ }
+
+    suspend fun refresh(read: suspend () -> T) {
+        try {
+            value = read()
+            failed = false
+        } catch (_: SQLiteException) {
+            failed = true
+        }
+    }
+}
+
+@Composable
+internal fun <T> rememberLocalRead(initial: T, changes: Flow<*>, vararg keys: Any?, read: suspend () -> T): LocalRead<T> {
+    val state = remember(*keys) { LocalRead(initial) }
+    val latestRead by rememberUpdatedState(read)
+    LaunchedEffect(state, state.revision, changes) {
+        changes.collect { state.refresh(latestRead) }
+    }
+    return state
+}
+
+internal suspend fun awaitReadingEnd(eligible: Boolean, mark: suspend () -> Unit) {
+    if (!eligible) return
+    delay(1000)
+    mark()
+}

@@ -77,7 +77,7 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
         val visible = tasks.filter { when (filter) {
             "进行中" -> it.state == "queued" || it.state == "running"
             "已暂停" -> it.state == "paused"
-            "失败" -> it.state == "failed" || it.state == "account"
+            "失败" -> it.state in setOf("failed", "account", "damaged")
             else -> true
         } }
         Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -96,7 +96,7 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
                         val title = chapters.first().albumTitle
                         val running = chapters.filter { it.state == "queued" || it.state == "running" }
                         val waiting = chapters.filter { it.state == "paused" }
-                        val failed = chapters.filter { it.state == "failed" || it.state == "account" }
+                        val failed = chapters.filter { it.state in setOf("failed", "account", "damaged") }
                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                             Row(Modifier.weight(1f).heightIn(min = 48.dp)
                                 .clickable(interactionSource = null, indication = null, role = Role.Button,
@@ -127,6 +127,8 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
                             "running" -> "下载中" to JasmineGlyph.Download
                             "queued" -> "排队中" to JasmineGlyph.Clock
                             "account" -> "账号或线路不匹配" to JasmineGlyph.Lock
+                            "damaged" -> "离线文件损坏" to JasmineGlyph.Warning
+                            "deleting" -> "删除未完成" to JasmineGlyph.Warning
                             else -> "下载失败" to JasmineGlyph.Warning
                         }
                         val canPause = entry.state == "running" || entry.state == "queued"
@@ -161,7 +163,7 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
                             val action = if (canPause) "暂停" else if (canResume) "继续" else "重试"
                             val glyph = if (canPause) JasmineGlyph.Pause else if (canResume) JasmineGlyph.Play else JasmineGlyph.Refresh
                             val tint = if (canPause) pauseColor else if (canResume) palette.read else retryColor
-                            ShelfIconButton(glyph, "$action ${entry.chapterTitle}", !busy, tint) {
+                            if (entry.state != "deleting") ShelfIconButton(glyph, "$action ${entry.chapterTitle}", !busy, tint) {
                                 act { if (canPause) pause(listOf(entry.key)) else resume(listOf(entry.key)) }
                             }
                             ShelfIconButton(JasmineGlyph.Trash, "取消下载 ${entry.chapterTitle}", !busy, palette.delete) {

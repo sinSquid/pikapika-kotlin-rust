@@ -44,13 +44,13 @@ import kotlinx.coroutines.delay
 internal enum class ToastTone { Info, Success, Failure }
 
 internal class JasmineToastState {
-    internal class Message(val text: String, val tone: ToastTone, val undo: (() -> Unit)?)
+    internal class Message(val text: String, val tone: ToastTone, val actionLabel: String, val undo: (() -> Unit)?)
 
     internal var message by mutableStateOf<Message?>(null)
         private set
 
-    fun show(text: String, tone: ToastTone = ToastTone.Info, undo: (() -> Unit)? = null) {
-        message = Message(text, tone, undo)
+    fun show(text: String, tone: ToastTone = ToastTone.Info, actionLabel: String = "撤销", undo: (() -> Unit)? = null) {
+        message = Message(text, tone, actionLabel, undo)
     }
 
     internal fun dismiss(item: Message) {
@@ -125,7 +125,7 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
                 message.undo?.let { undo ->
                     androidx.compose.material3.TextButton(onClick = {
                         if (state.message === message) { state.dismiss(message); undo() }
-                    }) { Text("撤销") }
+                    }) { Text(message.actionLabel) }
                 }
             }
         }

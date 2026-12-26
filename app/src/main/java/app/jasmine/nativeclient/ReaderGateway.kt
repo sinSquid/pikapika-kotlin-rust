@@ -39,7 +39,8 @@ internal data class Album(val id: Long, val title: String, val chapters: List<Ch
     val related: List<CatalogItem> = emptyList(),
     val works: List<String> = emptyList(), val actors: List<String> = emptyList(),
     val views: Long? = null, val likes: Long? = null, val photos: Long? = null,
-    val commentCount: Long? = null, val liked: Boolean? = null, val likesCount: Long = 0)
+    val commentCount: Long? = null, val liked: Boolean? = null, val likesCount: Long = 0,
+    val chineseTeam: String? = null, val creatorId: String? = null, val creatorName: String? = null)
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap,
     val fromDisk: Boolean = true)
@@ -260,21 +261,49 @@ internal class ReaderGateway(
         )
     }
 
-    private fun commentKey(album: Long, page: Int) = JSONObject().put("method", "comments").put("album", album).put("page", page)
+    private fun commentKey(album: Long, page: Int) = JSONObject().put("method", "comments").put("album", album).put("page", page).put("format", 2)
 
     suspend fun comments(album: Long, page: Int): JSONObject = withContext(background) {
         readRequest(commentKey(album, page))
     }
 
-    suspend fun refreshedComments(album: Long, page: Int): JSONObject? =
-        refreshed[commentKey(album, page).toString()]?.await()
+    suspend fun commentReplies(album: Long, parent: Long, page: Int): JSONObject = withContext(background) {
+        invoke(commentKey(album, page).put("parent", parent)).also(::validateCommentList)
+    }
 
-    suspend fun publishComment(album: Long, text: String, reply: Long?) = withContext(background) {
+    suspend fun likeComment(album: Long, id: Long, sourcePage: Int): Boolean = withContext(background) {
+        val owner = checkNotNull(session)
+        check(SessionVault.isCurrentOwner(owner))
+        try {
+            val result = invoke(JSONObject().put("method", "comment_like").put("id", id))
+            check(SessionVault.isCurrentOwner(owner))
+            result.getBoolean("liked")
+        } finally {
+            invalidateComments(album, sourcePage)
+        }
+    }
+
+    private fun publicFile(key: String) = cache.publicCache.file("$apiOrigin\n${session?.uid}\n$key")
+
+    fun commentVersion(album: Long, page: Int): Long =
+        cache.publicCache.version(publicFile(commentKey(album, page).toString()))
+
+    suspend fun refreshedComments(album: Long, page: Int): JSONObject? {
+        val key = commentKey(album, page).toString()
+        return refreshed.remove("$key\n${cache.publicCache.version(publicFile(key))}")?.await()
+    }
+
+    suspend fun publishComment(album: Long, text: String, reply: Long?, sourcePage: Int) = withContext(background) {
         invoke(JSONObject().put("method", "publish_comment").put("album", album).put("text", text).put("reply", reply))
-        val key = commentKey(album, 1).toString()
-        refreshed.remove(key)?.cancel()
-        cache.publicCache.file("$apiOrigin\n${session?.uid}\n$key").delete()
-        Unit
+        invalidateComments(album, sourcePage)
+    }
+
+    private fun invalidateComments(album: Long, sourcePage: Int) {
+        val key = commentKey(album, sourcePage).toString()
+        val file = publicFile(key)
+        val prior = cache.publicCache.version(file)
+        cache.publicCache.invalidate(file)
+        refreshed.remove("$key\n$prior")
     }
 
     suspend fun dailyCheckInStatus(day: Int): Boolean = withContext(background) {
@@ -291,6 +320,7 @@ internal class ReaderGateway(
 
     suspend fun login(username: String, password: String): AccountSession = withContext(background) {
         val data = invoke(JSONObject().put("method", "login").put("username", username).put("password", password))
+        data.put("login_account", username)
         AccountSession.decode(data.toString()) ?: throw IOException("invalid login response")
     }
 
@@ -306,9 +336,29 @@ internal class ReaderGateway(
         measuredApi("favorite/session", JSONObject().put("method", "validate_session")) { Unit }
     }
 
-    suspend fun toggleFavorite(id: Long): Boolean = measuredApi(
-        "favorite/toggle", JSONObject().put("method", "toggle_favorite").put("id", id),
-    ) { it.getBoolean("favorite") }
+    suspend fun setFavorite(id: Long, desired: Boolean, verifyOnly: Boolean): Boolean = withContext(background) {
+        val owner = checkNotNull(session)
+        fun status(): Boolean {
+            check(SessionVault.isCurrentOwner(owner))
+            val result = invoke(JSONObject().put("method", "favorite_status").put("id", id))
+            check(SessionVault.isCurrentOwner(owner))
+            return result.getBoolean("favorite")
+        }
+        val before = status()
+        if (verifyOnly || before == desired) return@withContext before
+        currentCoroutineContext().ensureActive()
+        check(SessionVault.isCurrentOwner(owner))
+        val actual = try {
+            invoke(JSONObject().put("method", "toggle_favorite").put("id", id)).getBoolean("favorite")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A toggle can succeed even when its response never arrives.
+            status()
+        }
+        check(SessionVault.isCurrentOwner(owner))
+        actual
+    }
 
     suspend fun manageFolder(operation: String, folder: Long? = null, name: String? = null, album: Long? = null) {
         withContext(background) {
@@ -375,7 +425,7 @@ internal class ReaderGateway(
     suspend fun refreshedList(filter: CatalogQuery, page: Int): CatalogPage? {
         val key = JSONObject().put("method", "catalog").put("filter", filter.payload())
             .put("page", page).put("order", filter.order).toString()
-        return refreshed.remove(key)?.await()?.let(::parseCatalogPage)
+        return refreshed[key]?.await()?.let(::parseCatalogPage)
     }
 
     private fun parseAlbum(id: Long, data: JSONObject): Album {
@@ -405,6 +455,9 @@ internal class ReaderGateway(
             }.filter { it.id != id }.distinctBy { it.id } }.orEmpty(),
             terms("works"), terms("actors"), count("total_views"), count("likes_count"), count("total_photos"),
             count("comment_total"), data.opt("liked") as? Boolean, data.optLong("likes_count"),
+            (data.opt("chinese_team") as? String)?.takeIf { it.isNotBlank() },
+            (data.optJSONObject("creator")?.opt("_id") as? String)?.takeIf { it.isNotBlank() },
+            data.optJSONObject("creator")?.opt("name") as? String,
         )
     }
 
@@ -446,11 +499,11 @@ internal class ReaderGateway(
         snapshot?.images?.clear()
     }
 
-    suspend fun avatar(name: String): Bitmap? = withContext(artworkIo) {
+    suspend fun avatar(media: JSONObject): Bitmap? = withContext(artworkIo) {
         val context = currentCoroutineContext()
         context.ensureActive()
         cache.read(session?.uid) { directory ->
-            decodeArtwork(JSONObject().put("method", "avatar").put("name", name), directory, 160, 160) { context.ensureActive() }
+            decodeArtwork(JSONObject().put("method", "avatar").put("media", media), directory, 160, 160) { context.ensureActive() }
         }
     }
 
@@ -513,12 +566,13 @@ internal class ReaderGateway(
         )
     }
 
-    fun offlinePages(chapter: OfflineChapter, onCorrupt: () -> Unit = {}) =
+    fun offlinePages(chapter: OfflineChapter, onCorrupt: (Int) -> Unit = {}) =
         ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, { location, width ->
             try {
-                decodePage(location, width)
+                val bitmap = location.decodeOffline(location.sampleFor(width))
+                ReaderPage(location.file, location.width, location.height, bitmap)
             } catch (error: IOException) {
-                onCorrupt()
+                onCorrupt(chapter.files.indexOf(location))
                 throw error
             }
         })
@@ -630,16 +684,30 @@ internal class ReaderGateway(
             "browse", "search", "weekly", "weekly_options" -> 30L
             else -> 0L
         }
-        val file = cache.publicCache.file("$apiOrigin\n${session?.uid}\n$key")
-        val cached = if (ttl > 0) cache.publicCache.read(file) else null
+        val file = publicFile(key)
+        val comments = endpoint == "comments"
+        val version = if (comments) cache.publicCache.version(file) else null
+        val requestKey = if (version == null) key else "$key\n$version"
+        val cached = when {
+            version != null -> cache.publicCache.readVersioned(file, version)?.takeIf {
+                try { validateCommentList(it); true }
+                catch (_: org.json.JSONException) { false }
+            }
+            ttl > 0 -> cache.publicCache.read(file)
+            else -> null
+        }
         suspend fun fetch(rank: Int): JSONObject {
             val pending = CompletableDeferred<JSONObject>()
             while (true) {
-                val other = pendingReads.putIfAbsent(key, pending) ?: break
-                try { return JSONObject(other.await().toString()) }
+                val other = pendingReads.putIfAbsent(requestKey, pending) ?: break
+                try {
+                    val data = other.await()
+                    if (version != null && cache.publicCache.version(file) != version) throw IOException("Superseded comments")
+                    return JSONObject(data.toString())
+                }
                 catch (e: CancellationException) {
                     currentCoroutineContext().ensureActive()
-                    pendingReads.remove(key, other)
+                    pendingReads.remove(requestKey, other)
                 }
             }
             try {
@@ -647,29 +715,39 @@ internal class ReaderGateway(
                     routedRead(request, endpoint, timing)
                 }
                 currentCoroutineContext().ensureActive()
-                if (ttl > 0) try { cache.publicCache.write(file, data) }
-                catch (_: IOException) { Log.w("JasmineApi", "Cache write failed endpoint=$endpoint") }
+                if (comments) validateCommentList(data)
+                if (ttl > 0) try {
+                    if (version == null) cache.publicCache.write(file, data)
+                    else cache.publicCache.writeVersioned(file, version, data)
+                } catch (_: IOException) {
+                    Log.w("JasmineApi", "Cache write failed endpoint=$endpoint")
+                }
+                if (version != null && cache.publicCache.version(file) != version) throw IOException("Superseded comments")
                 pending.complete(data)
                 return data
             } catch (e: Throwable) {
                 pending.completeExceptionally(e)
                 throw e
-            } finally { pendingReads.remove(key, pending) }
+            } finally { pendingReads.remove(requestKey, pending) }
         }
         if (cached != null) {
             val age = System.currentTimeMillis() - file.lastModified()
             val stale = age !in 0 until ttl * 60000 || (endpoint == "album" && age >= 600_000L)
             if (stale || (endpoint == "album" && session != null)) {
                 if (refreshed.size > 32) refreshed.entries.removeIf { it.value.isCompleted }
-                refreshed.compute(key) { _, previous ->
+                refreshed.compute(requestKey) { _, previous ->
                     previous?.takeUnless { it.isCompleted } ?: refreshScope.async {
                         try { fetch(3) }
                         catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { Log.w("JasmineApi", "Refresh failed endpoint=$endpoint"); null }
+                        catch (error: Exception) {
+                            if (comments) throw error
+                            Log.w("JasmineApi", "Refresh failed endpoint=$endpoint")
+                            null
+                        }
                     }
                 }
             } else {
-                refreshed[key]?.takeIf { it.isCompleted }?.let { refreshed.remove(key, it) }
+                refreshed[requestKey]?.takeIf { it.isCompleted }?.let { refreshed.remove(requestKey, it) }
             }
             if (BuildConfig.DEBUG) Log.d("JasmineApi", "cache=$endpoint stale=$stale")
             return cached
@@ -691,7 +769,7 @@ internal class ReaderGateway(
         }
         val saved = if (local) null else preferences?.load(RouteDirectory.key)
         val candidates = if (local) listOfNotNull(apiOrigin, fixtureFallback).toMutableList() else
-            (listOf(apiOrigin) + RouteDirectory.decode(saved, NetworkSettings()).hosts(NetworkRoute.Api, apiOrigin) +
+            (listOf(apiOrigin) + RouteDirectory.decode(saved, NetworkSettings()).hosts(NetworkRoute.Api, apiOrigin).filter(NetworkRoute.Api::supportsSelection) +
                 NetworkRoute.Api.builtInOrigins).distinct().toMutableList()
         val now = SystemClock.elapsedRealtime()
         if ((browseCooldowns[apiOrigin] ?: 0L) > now) throw ApiFailure("http", 429)

@@ -112,10 +112,10 @@ internal object Subscriptions {
         }
     }
 
-    suspend fun acknowledge(owner: Long, albumId: Long, remoteId: String) {
+    suspend fun acknowledge(owner: Long, albumId: Long, remoteId: String, expected: String) {
         if (remoteId.isBlank() || (loaded(owner) && albumId !in entries(owner))) return
         update(owner, setOf(albumId)) {
-            if (generation(owner, albumId) == null) return@update
+            if (generation(owner, albumId) != expected) return@update
             execSQL("INSERT OR REPLACE INTO chapters VALUES(?,?,?,1,1,0)", arrayOf(owner, albumId, remoteId))
         }
     }

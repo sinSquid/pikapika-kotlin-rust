@@ -56,6 +56,16 @@ internal enum class NetworkRoute(val title: String, val defaultOrigin: String, v
 
     val key: String get() = name.lowercase(Locale.ROOT)
     val builtInOrigins: List<String> get() = initialHosts.map { "https://$it" }
+
+    fun supportsSelection(origin: String): Boolean {
+        if (origin in builtInOrigins) return true
+        val address = URI(origin)
+        if (address.port != -1 && address.port != 443) return false
+        val host = address.host ?: return false
+        return ':' in host || host.split('.').let { octets ->
+            octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 }
+        }
+    }
 }
 
 internal data class NetworkSettings(val api: String = "", val images: String = "", val proxy: String = "",
@@ -71,7 +81,7 @@ internal data class NetworkSettings(val api: String = "", val images: String = "
         val override = origin.takeUnless { it == route.defaultOrigin }.orEmpty()
         return when (route) {
             NetworkRoute.Api -> copy(api = override)
-            NetworkRoute.Images -> copy(images = override)
+            NetworkRoute.Images -> copy(images = origin)
         }
     }
 
@@ -207,6 +217,7 @@ internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineSco
             if (route == NetworkRoute.Api) {
                 ApiRoutes.record(host, "probe", status == null || status < 500, elapsed, firstByte)
             }
+            if (status != null && status >= 500) return@withPermit null
             RouteMeasurement(elapsed, firstByte, transfer, status)
         } catch (e: CancellationException) { throw e }
         catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1) else null }
@@ -226,7 +237,7 @@ internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineSco
     private suspend fun evaluate(base: NetworkSettings, routes: RouteDirectory): RouteChoice = coroutineScope {
         val results = NetworkRoute.entries.flatMap { route ->
             val selected = base.origin(route)
-            (listOf(selected) + routes.hosts(route, selected)).distinct().map { host ->
+            (listOf(selected) + routes.hosts(route, selected)).distinct().filter(route::supportsSelection).map { host ->
                 async { (route to host) to measure(base, route, host) }
             }
         }.awaitAll().toMap().toMutableMap()
@@ -420,7 +431,7 @@ internal fun NetworkDialog(
                             Row(
                                 Modifier.weight(1f).heightIn(min = routeRowHeight)
                                     .selectable(
-                                        selected = origin == selected, enabled = !busy, role = Role.RadioButton,
+                                        selected = origin == selected, enabled = !busy && route.supportsSelection(origin), role = Role.RadioButton,
                                         onClick = { settings = settings.withOrigin(route, origin) },
                                     )
                                     .padding(horizontal = 6.dp, vertical = 6.dp),
@@ -435,6 +446,7 @@ internal fun NetworkDialog(
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = if (origin == selected) FontWeight.SemiBold else FontWeight.Normal,
                                         overflow = TextOverflow.MiddleEllipsis)
+                                    if (!route.supportsSelection(origin)) Text("仅测速", style = MaterialTheme.typography.bodySmall)
                                     if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                 }
                             }

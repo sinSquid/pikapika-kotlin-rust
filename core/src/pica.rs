@@ -27,6 +27,7 @@ struct Network {
     proxy: Option<String>,
     api: Option<std::net::IpAddr>,
     images: Option<std::net::IpAddr>,
+    image_origin: Option<String>,
 }
 static CLIENT: Mutex<Option<(Network, Api)>> = Mutex::new(None);
 static COVERS: Mutex<BTreeMap<String, Media>> = Mutex::new(BTreeMap::new());
@@ -44,6 +45,7 @@ fn client(r: &Value) -> Result<Api> {
             .map(str::to_owned),
         api: ip(r, "api"),
         images: ip(r, "images"),
+        image_origin: r["images"].as_str().map(str::to_owned),
     };
     let mut cache = CLIENT.lock().map_err(|_| Failure::Input("网络不可用"))?;
     if let Some((key, client)) = cache.as_ref() {
@@ -131,6 +133,19 @@ impl Write for SizeProbeWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         self.target.flush()
     }
+}
+
+fn routed_media(mut media: Media, request: &Value) -> Media {
+    const HOSTS: [&str; 2] = [
+        "https://storage1.picacomic.com",
+        "https://storage-b.picacomic.com",
+    ];
+    if let Some(origin) = request["images"].as_str() {
+        if HOSTS.contains(&origin) && HOSTS.contains(&media.file_server.trim_end_matches('/')) {
+            media.file_server = origin.to_owned();
+        }
+    }
+    media
 }
 
 fn save_image(
@@ -308,6 +323,45 @@ fn favourites(api: &Api, path: &Path, r: &Value, folder: u64, page: u32) -> Resu
     );
     Ok(data)
 }
+fn comment_id(path: &Path, local: u64) -> Result<String> {
+    let id = resolve(path, local)?;
+    id.strip_prefix("comment:")
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or(Failure::Input("无效评论"))
+}
+
+fn comment_page(path: &Path, data: &Value) -> Result<Value> {
+    let docs = data["docs"]
+        .as_array()
+        .ok_or(Failure::Input("评论数据无效"))?;
+    let mut keys = Vec::with_capacity(docs.len());
+    for row in docs {
+        let id = row["_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(Failure::Input("评论标识无效"))?;
+        if !row["content"].is_string() {
+            return Err(Failure::Input("评论内容无效"));
+        }
+        keys.push(format!("comment:{id}"));
+    }
+    let ids = record(path, keys)?;
+    let list: Vec<_> = docs
+        .iter()
+        .zip(ids)
+        .map(|(row, id)| {
+            let user = &row["_user"];
+            json!({
+                "CID": id.to_string(), "nickname": user["name"], "content": row["content"],
+                "avatar": user["avatar"], "liked": row["isLiked"], "likes": row["likesCount"],
+                "children": row["commentsCount"]
+            })
+        })
+        .collect();
+    Ok(json!({"list":list,"total":data["total"],"pages":data["pages"]}))
+}
+
 fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result<Value> {
     let method = r["method"].as_str().unwrap_or_default();
     let mut api = client(r)?;
@@ -397,6 +451,8 @@ fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result
                     match f["field"].as_i64() {
                         Some(2) => api.filtered_comics("a", Some(query), sort, page)?,
                         Some(3) => api.filtered_comics("t", Some(query), sort, page)?,
+                        Some(5) => api.filtered_comics("ct", Some(query), sort, page)?,
+                        Some(6) => api.filtered_comics("ca", Some(query), sort, page)?,
                         _ => api.search(query, &[], sort, page)?,
                     }
                 }
@@ -436,8 +492,13 @@ fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result
             Ok(
                 json!({"id":key,"title":detail.comic.title,"chapters":chapters,"favorite":detail.is_favourite,"liked":detail.is_liked,"likes_count":detail.likes_count,
                 "authors":detail.comic.author.into_iter().collect::<Vec<_>>(),"total_views":detail.views_count,"total_photos":detail.pages_count,"comment_total":detail.comments_count,
+                "chinese_team":detail.chinese_team,"creator":detail.creator,
                 "published":detail.created_at,"description":detail.description,"tags":detail.tags,"updated":detail.updated_at.unwrap_or_default()}),
             )
+        }
+        "favorite_status" => {
+            let detail = api.detail(&resolve(path, item(r, "id")?)?)?;
+            Ok(json!({"favorite":detail.is_favourite}))
         }
         "toggle_favorite" => {
             let id = resolve(path, item(r, "id")?)?;
@@ -472,7 +533,7 @@ fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result
                     .thumb
                     .ok_or(Failure::Input("暂无封面"))?
             };
-            save_image(&api, &media, &file, false, None)
+            save_image(&api, &routed_media(media, r), &file, false, None)
         }
         "chapter" => {
             let album = item(r, "album")?;
@@ -537,42 +598,45 @@ fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result
                 return Err(Failure::RateLimited(Some(delay.to_owned())));
             }
             let media = serde_json::from_value(chapter["media"].clone())?;
-            save_image(&api, &media, &file, offline, (!offline).then_some(on_size))
+            save_image(
+                &api,
+                &routed_media(media, r),
+                &file,
+                offline,
+                (!offline).then_some(on_size),
+            )
         }
         "comments" => {
-            let id = resolve(path, item(r, "album")?)?;
+            let (kind, id) = match r["parent"].as_u64() {
+                Some(parent) => ("comment", comment_id(path, parent)?),
+                None => ("comic", resolve(path, item(r, "album")?)?),
+            };
             let data = api.extra(serde_json::from_value(
-                json!({"op":"comments","kind":"comic","id":id,"page":page}),
+                json!({"op":"comments","kind":kind,"id":id,"page":page}),
             )?)?;
-            let docs = data["docs"]
-                .as_array()
-                .ok_or(Failure::Input("评论数据无效"))?;
-            let ids = record(
-                path,
-                docs.iter()
-                    .filter_map(|v| v["_id"].as_str().map(|s| format!("comment:{s}"))),
-            )?;
-            let list: Vec<_> = docs
-                .iter()
-                .filter(|v| v["_id"].is_string())
-                .zip(ids)
-                .map(|(v, n)| {
-                    json!({
-                      "CID":n.to_string(),"nickname":v["_user"]["name"],"content":v["content"]
-                    })
-                })
-                .collect();
-            Ok(json!({"list":list,"total":data["total"]}))
+            comment_page(path, &data)
+        }
+        "comment_like" => {
+            let id = comment_id(path, item(r, "id")?)?;
+            let data = api.extra(Extra::LikeComment { id })?;
+            match data["action"].as_str() {
+                Some("like") => Ok(json!({"liked":true})),
+                Some("unlike") => Ok(json!({"liked":false})),
+                _ => Err(Failure::Input("无法确认评论点赞结果")),
+            }
+        }
+        "avatar" => {
+            let media: Media = serde_json::from_value(r["media"].clone())?;
+            let root = Path::new(r["cache"].as_str().ok_or(Failure::Input("缺少缓存路径"))?);
+            let file = root.join(format!("avatars/{:x}.img", md5::compute(&media.path)));
+            if let Some(info) = cached_image(r, &file, on_size)? {
+                return Ok(info);
+            }
+            save_image(&api, &routed_media(media, r), &file, false, None)
         }
         "publish_comment" => {
             let (kind, id) = if let Some(reply) = r["reply"].as_u64() {
-                let id = resolve(path, reply)?;
-                (
-                    "comment",
-                    id.strip_prefix("comment:")
-                        .ok_or(Failure::Input("无效评论"))?
-                        .to_owned(),
-                )
+                ("comment", comment_id(path, reply)?)
             } else {
                 ("comic", resolve(path, item(r, "album")?)?)
             };
@@ -584,7 +648,18 @@ fn dispatch(r: &Value, path: &Path, on_size: &mut dyn FnMut(u32, u32)) -> Result
         "probe_route" => {
             let start = std::time::Instant::now();
             let images = r["kind"].as_str() == Some("images");
-            let status = api.probe_network(images)?;
+            let candidate = r[if images { "images" } else { "api" }].as_str();
+            let origin = candidate.filter(|raw| {
+                reqwest::Url::parse(raw).ok().is_some_and(|url| {
+                    url.scheme() == "https"
+                        && url.host_str().is_some_and(|name| {
+                            name.trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_err()
+                        })
+                })
+            });
+            let status = api.probe_origin(images, origin)?;
             Ok(json!({"status":status,"milliseconds":start.elapsed().as_millis() as u64}))
         }
         "daily_check_in_status" => {
@@ -640,6 +715,50 @@ mod tests {
 
     fn respond(request: &Value, path: &Path) -> Value {
         respond_with_size(request, path, &mut |_, _| {})
+    }
+
+    #[test]
+    fn selected_image_origin_only_rewrites_verified_media_hosts() {
+        let media = Media {
+            file_server: "https://storage-b.picacomic.com/".into(),
+            path: "book/page.jpg".into(),
+        };
+        let choice = json!({"images":"https://storage1.picacomic.com"});
+        let selected = routed_media(media.clone(), &choice);
+        assert_eq!(selected.file_server, "https://storage1.picacomic.com");
+        assert_eq!(selected.path, media.path);
+        assert_eq!(
+            routed_media(media.clone(), &json!({"images":"https://127.0.0.1"})).file_server,
+            media.file_server
+        );
+        let other = Media {
+            file_server: "https://storage.wikawika.xyz".into(),
+            ..media
+        };
+        assert_eq!(
+            routed_media(other.clone(), &choice).file_server,
+            other.file_server
+        );
+    }
+
+    #[test]
+    fn comment_ids_round_trip_and_unknown_state_is_not_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids.json");
+        let data = json!({"docs":[{"_id":"main","content":"first","commentsCount":2,"likesCount":1,
+            "isLiked":true,"_user":{"name":"sample","avatar":{"path":"a","fileServer":"https://storage1.picacomic.com"}}},
+            {"_id":"child","content":"second"}],"total":2,"pages":1});
+        let result = comment_page(&path, &data).unwrap();
+        let entry = &result["list"][0];
+        let cid = entry["CID"].as_str().unwrap().parse().unwrap();
+        assert_eq!(comment_id(&path, cid).unwrap(), "main");
+        assert_eq!(entry["children"], 2);
+        assert_eq!(entry["avatar"]["path"], "a");
+        assert_eq!(entry["liked"], true);
+        assert!(result["list"][1]["liked"].is_null());
+        assert!(comment_page(&path, &json!({"docs":[{"_id":"n"}]})).is_err());
+        let book = record(&path, ["book".into()]).unwrap()[0];
+        assert!(comment_id(&path, book).is_err());
     }
 
     #[test]

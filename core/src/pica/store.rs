@@ -128,7 +128,42 @@ fn stable_ids(path: &Path, album: u64, episodes: &mut [Value], seeds: &Value) ->
 type Slot<T> = Arc<Mutex<Option<(Instant, T)>>>;
 type Slots<T> = LazyLock<Mutex<BTreeMap<String, Slot<T>>>>;
 static DIRECTORIES: Slots<Arc<Vec<Value>>> = LazyLock::new(Default::default);
-static FAVORITES: Slots<Vec<(Vec<Comic>, u32, u32)>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct FavoritePages {
+    pages: Vec<(Vec<Comic>, u32, u32)>,
+    // Keep only positions. The page cache owns all comic metadata and cover info.
+    positions: std::collections::HashMap<String, (usize, usize)>,
+}
+
+impl FavoritePages {
+    fn push(&mut self, docs: Vec<Comic>, total: u32, last: u32) {
+        let page = self.pages.len();
+        for (index, comic) in docs.iter().enumerate() {
+            self.positions
+                .entry(comic.id.clone())
+                .or_insert((page, index));
+        }
+        self.pages.push((docs, total, last));
+    }
+
+    fn folder(&self, ids: &std::collections::BTreeSet<String>, page: u32) -> (Vec<Comic>, u32) {
+        let mut matches: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.positions.get(id).copied())
+            .collect();
+        matches.sort_unstable();
+        let total = matches.len() as u32;
+        let docs = matches
+            .into_iter()
+            .skip(page.saturating_sub(1) as usize * 20)
+            .take(20)
+            .map(|(p, i)| self.pages[p].0[i].clone())
+            .collect();
+        (docs, total)
+    }
+}
+
+static FAVORITES: Slots<FavoritePages> = LazyLock::new(Default::default);
 
 fn slot<T>(slots: &Slots<T>, key: String) -> Result<Slot<T>> {
     let mut map = slots.lock().map_err(|_| Failure::Input("缓存不可用"))?;
@@ -198,16 +233,11 @@ pub(super) fn invalidate_favorites(path: &Path, r: &Value, id: &str, added: bool
             continue;
         };
         // Pages before the changed item keep their ordering. Reload the boundary and tail.
-        let boundary = if added {
-            pages.len().saturating_sub(1)
-        } else {
-            pages
-                .iter()
-                .position(|(docs, _, _)| docs.iter().any(|c| c.id == id))
-                .unwrap_or_else(|| pages.len().saturating_sub(1))
-        };
-        pages.truncate(boundary);
-        for (_, total, _) in pages {
+        let tail = pages.pages.len().saturating_sub(1);
+        let boundary = pages.positions.get(id).map_or(tail, |&(index, _)| index);
+        pages.pages.truncate(boundary);
+        pages.positions.retain(|_, (index, _)| *index < boundary);
+        for (_, total, _) in &mut pages.pages {
             *total = if added {
                 total.saturating_add(1)
             } else {
@@ -237,32 +267,41 @@ pub(super) fn favorite_page(
     {
         *cache = None;
     }
-    let (_, pages) = cache.get_or_insert_with(|| (Instant::now(), Vec::new()));
-    let mut matched = Vec::new();
-    for n in 1.. {
-        if n as usize > pages.len() {
-            let list = api.favourites(newest, n)?;
-            pages.push((list.docs, list.total, list.pages));
-        }
-        let (docs, total, last) = &pages[n as usize - 1];
-        if let Some(ids) = ids {
-            matched.extend(docs.iter().filter(|c| ids.contains(&c.id)).cloned());
-            if n >= *last || matched.len() == ids.len() {
-                break;
+    let (_, pages) = cache.get_or_insert_with(|| (Instant::now(), FavoritePages::default()));
+    if let Some(ids) = ids {
+        // Reuse the remote ordering across folder changes. Stop as soon as all IDs are located.
+        let mut missing: std::collections::HashSet<_> = ids
+            .iter()
+            .filter(|id| !pages.positions.contains_key(*id))
+            .collect();
+        while !missing.is_empty()
+            && pages
+                .pages
+                .last()
+                .is_none_or(|(_, _, last)| pages.pages.len() < *last as usize)
+        {
+            let list = api.favourites(newest, pages.pages.len() as u32 + 1)?;
+            for comic in &list.docs {
+                missing.remove(&comic.id);
             }
-        } else if n == page || n >= *last {
-            return Ok((if n == page { docs.clone() } else { vec![] }, *total));
+            pages.push(list.docs, list.total, list.pages);
+        }
+        return Ok(pages.folder(ids, page));
+    }
+    for n in 1..=page {
+        if n as usize > pages.pages.len() {
+            let list = api.favourites(newest, n)?;
+            pages.push(list.docs, list.total, list.pages);
+        }
+        let (docs, total, last) = &pages.pages[n as usize - 1];
+        if n == page {
+            return Ok((docs.clone(), *total));
+        }
+        if n >= *last {
+            return Ok((vec![], *total));
         }
     }
-    let total = matched.len() as u32;
-    Ok((
-        matched
-            .into_iter()
-            .skip(page.saturating_sub(1) as usize * 20)
-            .take(20)
-            .collect(),
-        total,
-    ))
+    Err(Failure::Input("无效页码"))
 }
 
 #[cfg(test)]
@@ -270,13 +309,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn favorite_projection_is_ordered_unique_and_invalidates_the_changed_tail() {
+        let path = tempfile::tempdir().unwrap();
+        let request = json!({"session":{"uid":9}});
+        let key = format!("{}:true", scope(path.path(), &request));
+        let entry = slot(&FAVORITES, key).unwrap();
+        let mut index = FavoritePages::default();
+        for n in 0..3 {
+            let docs = (0..20)
+                .map(|i| Comic {
+                    id: (n * 20 + i).to_string(),
+                    title: String::new(),
+                    author: None,
+                    thumb: None,
+                })
+                .collect();
+            index.push(docs, 60, 3);
+        }
+        let ids = (0..60).step_by(2).map(|i| i.to_string()).collect();
+        let (page, total) = index.folder(&ids, 2);
+        assert_eq!((page.len(), total), (10, 30));
+        assert_eq!(page[0].id, "40");
+        *entry.lock().unwrap() = Some((Instant::now(), index));
+        invalidate_favorites(path.path(), &request, "30", false, false);
+        let guard = entry.lock().unwrap();
+        let kept = &guard.as_ref().unwrap().1;
+        assert_eq!(kept.pages.len(), 1);
+        assert_eq!(kept.positions.len(), 20);
+        assert!(!kept.positions.contains_key("30"));
+    }
+
+    #[test]
     fn directory_uses_numeric_order_across_pages_without_changing_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ids.json");
         for orders in [[1, 2, 3, 10], [10, 3, 2, 1], [3, 10, 1, 2]] {
-            let mut rows = orders.map(|order| json!({"order":order,"remote_id":format!("ep{order}")}));
+            let mut rows =
+                orders.map(|order| json!({"order":order,"remote_id":format!("ep{order}")}));
             stable_ids(&path, 5, &mut rows, &Value::Null).unwrap();
-            assert_eq!(rows.map(|row| row["order"].as_u64().unwrap()), [1, 2, 3, 10]);
+            assert_eq!(
+                rows.map(|row| row["order"].as_u64().unwrap()),
+                [1, 2, 3, 10]
+            );
         }
     }
 

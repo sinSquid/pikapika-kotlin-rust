@@ -26,6 +26,7 @@ internal fun ReaderBookmarks(
     bookmarks: List<PageBookmark>,
     chapterNumbers: Map<Long, Int>,
     busy: Boolean,
+    retry: (() -> Unit)?,
     close: () -> Unit,
     toast: JasmineToastState,
     open: (PageBookmark) -> Unit,
@@ -46,10 +47,12 @@ internal fun ReaderBookmarks(
     ) {
         if (bookmarks.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("暂无书签", color = MaterialTheme.colorScheme.onSurface)
+                if (retry != null) JasmineRetryIcon("书签读取失败，点击重试", onRetry = retry)
+                else Text("暂无书签", color = MaterialTheme.colorScheme.onSurface)
             }
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
+                if (retry != null) item { JasmineRetryIcon("书签读取失败，点击重试", onRetry = retry) }
                 items(bookmarks, key = { "${it.chapter}:${it.page}" }) { entry ->
                     val chapter = chapterNumbers[entry.chapter]?.let { "第 $it 章" } ?: entry.title
                     val label = "$chapter · 第 ${entry.page + 1} 页"
