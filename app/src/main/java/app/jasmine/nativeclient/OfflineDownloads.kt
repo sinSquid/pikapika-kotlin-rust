@@ -19,6 +19,8 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Operation
 import androidx.work.WorkManager
+import androidx.work.WorkInfo
+import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
@@ -107,16 +109,30 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         val successors = album.chapters.zipWithNext().associate { (current, next) -> current.id to next }
         val db = writableDatabase
         val keys = db.transaction {
-            chapters.map { chapter ->
+            val selected = chapters.map { chapter ->
                 val key = DownloadKey(account, album.id, chapter.id)
                 db.execSQL("""INSERT OR IGNORE INTO downloads
                     (account,album,chapter,album_title,chapter_title,created,api_origin) VALUES(?,?,?,?,?,?,?)""",
                     arrayOf<Any>(account, album.id, chapter.id, album.title, chapter.title, System.currentTimeMillis(), origin))
-                val next = successors[chapter.id]
-                db.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE $match",
-                    arrayOf<Any?>(next?.id, next?.title, account, album.id, chapter.id))
                 key
             }
+            // A new installment can change a previously downloaded chapter's successor.
+            val stored = db.rawQuery("SELECT chapter,next_id,next_title FROM downloads WHERE account=? AND album=?",
+                arrayOf(account.toString(), album.id.toString())).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val next = successors[id]
+                        if (cursor.getLong(1) != (next?.id ?: 0L) || cursor.getString(2) != next?.title) add(id)
+                    }
+                }
+            }
+            for (id in stored) {
+                val next = successors[id]
+                db.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE $match",
+                    arrayOf<Any?>(next?.id, next?.title, account, album.id, id))
+            }
+            selected
         }
         changed()
         return keys
@@ -210,6 +226,22 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
             changed()
         }
         return result
+    }
+
+    fun readyChapters(account: Long, album: Long): List<DownloadEntry> = readableDatabase.rawQuery(
+        """SELECT chapter,album_title,chapter_title,total,created,next_id FROM downloads
+            WHERE account=? AND album=? AND state='ready' ORDER BY chapter""",
+        arrayOf(account.toString(), album.toString()),
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val total = cursor.getInt(3)
+                add(DownloadEntry(DownloadKey(account, album, id), cursor.getString(1),
+                    cursor.getString(2).ifBlank { "章节 ID $id" }, total, "ready", total,
+                    cursor.getLong(4), cursor.getLong(5).takeIf { it > 0 }))
+            }
+        }
     }
 
     fun readyEntry(key: DownloadKey): DownloadEntry? = readableDatabase.query(
@@ -380,19 +412,20 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         }
     }
 
-    suspend fun open(entry: DownloadEntry): OfflineChapter = withChapterLock(entry.key) {
+    suspend fun open(entry: DownloadEntry, start: Int = 0): OfflineChapter = withChapterLock(entry.key) {
         val key = entry.key
         if (currentState(key) != "ready") throw OfflineUnavailable()
         if (entry.total <= 0) {
-            flagDamage(key)
+            flagDamage(key, 0)
             throw OfflineUnavailable()
         }
+        val target = start.coerceIn(0, entry.total - 1)
         val downloaded = pages(key)
         val files = ArrayList<PageLocation>(downloaded.size)
         for (index in 0 until entry.total) {
             coroutineContext.ensureActive()
             val location = downloaded[index]
-            if (location == null || !location.file.isFile || location.file.length() == 0L) {
+            if (location == null || (index == target && !location.isUsable())) {
                 flagDamage(key, index)
                 throw OfflineUnavailable()
             }
@@ -404,6 +437,37 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
             if (it.moveToFirst() && !it.isNull(0)) ChapterLink(it.getLong(0), it.getString(1)) else null
         }
         OfflineChapter(entry.chapterTitle, files, next, manifest(key)?.payload?.optString("remote_id").orEmpty())
+    }
+
+    suspend fun validateRemaining(entry: DownloadEntry, chapter: OfflineChapter, start: Int) {
+        for ((index, location) in chapter.files.withIndex()) {
+            coroutineContext.ensureActive()
+            if (index != start && !validatePage(entry.key, index, location)) return
+        }
+    }
+
+    // A broken starting page prevents the reader's normal validation effect from running.
+    suspend fun validateDamaged(key: DownloadKey) {
+        if (currentState(key) != "damaged") return
+        for ((index, location) in pages(key)) {
+            coroutineContext.ensureActive()
+            if (!validatePage(key, index, location)) return
+        }
+    }
+
+    private suspend fun validatePage(key: DownloadKey, index: Int, location: PageLocation): Boolean {
+        if (location.isUsable()) return true
+        // A repair may have taken over since the initial read. Check the row and file again.
+        return withChapterLock(key) {
+            if (currentState(key) !in setOf("ready", "damaged")) return@withChapterLock false
+            val matches = readableDatabase.query("download_pages", arrayOf("path", "width", "height"),
+                "$match AND page=?", key.arguments() + index.toString(), null, null, null).use {
+                it.moveToFirst() && it.getString(0) == location.file.absolutePath &&
+                    it.getInt(1) == location.width && it.getInt(2) == location.height
+            }
+            if (matches && !location.isUsable()) flagDamage(key, index)
+            true
+        }
     }
 
     fun delete(key: DownloadKey, root: File) {
@@ -566,33 +630,52 @@ internal class OfflineDownloads(
         withContext(Dispatchers.IO) { store.checkReadyFiles(account) }
     }
 
-    private suspend fun recoverTasks(account: Long) = command {
+    private suspend fun recoverTasks(account: Long) = withContext(Dispatchers.IO) {
         val legacyBooks = mutableMapOf<String, Boolean>()
-        for ((key, state) in store.recoveryKeys()) {
+        val states = listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
+        for (batch in store.recoveryKeys().chunked(64)) {
             coroutineContext.ensureActive()
-            when {
-                state == "deleting" -> try {
-                    finishDeletion(key)
-                } catch (canceled: CancellationException) {
-                    throw canceled
-                } catch (_: Exception) {
-                    android.util.Log.w("JasmineDownload", "Incomplete deletion will be retried")
-                }
-                state == "paused" -> workManager.cancelUniqueWork(key.workName).result.get()
-                key.account == account -> {
-                    val original = store.origin(key)
-                    if (original == origin) {
-                        enqueueChapter(workManager, key, routes).result.get()
-                    } else {
-                        val hasLegacyWork = original == null && (
-                            legacyBooks.getOrPut(key.legacyWorkName) {
-                                workManager.getWorkInfosForUniqueWork(key.legacyWorkName).get().any { !it.state.isFinished }
-                            } || workManager.getWorkInfosForUniqueWork(key.workName).get().any { !it.state.isFinished }
-                        )
-                        if (!hasLegacyWork) store.transition(key, "account", pendingStates)
+            val names = batch.map { it.first.workName }
+            val query = WorkQuery.Builder.fromUniqueWorkNames(names).addStates(states).build()
+            val active = workManager.getWorkInfos(query).get()
+            val tagged = active.flatMap { it.tags }.toSet()
+            val hasUntagged = active.any { info -> info.tags.none { it in names } }
+            val operations = mutableListOf<Operation>()
+            for ((key, state) in batch) {
+                coroutineContext.ensureActive()
+                if (state == "paused" && !hasUntagged && key.workName !in tagged) continue
+                if (state in pendingStates && key.account != account) continue
+                // Only serialize the individual decision with user commands. KEEP
+                // protects existing workers from versions without the chapter tag.
+                downloadCommands.withLock {
+                    if (store.currentState(key) != state) return@withLock
+                    when (state) {
+                        "deleting" -> try {
+                            finishDeletion(key)
+                        } catch (canceled: CancellationException) {
+                            throw canceled
+                        } catch (_: Exception) {
+                            android.util.Log.w("JasmineDownload", "Incomplete deletion will be retried")
+                        }
+                        "paused" -> operations.add(workManager.cancelUniqueWork(key.workName))
+                        else -> {
+                            val original = store.origin(key)
+                            if (original == origin) {
+                                if (key.workName !in tagged) operations.add(enqueueChapter(workManager, key, routes))
+                            } else {
+                                val legacy = original == null && (
+                                    legacyBooks.getOrPut(key.legacyWorkName) {
+                                        workManager.getWorkInfosForUniqueWork(key.legacyWorkName).get().any { !it.state.isFinished }
+                                    } || key.workName in tagged || hasUntagged &&
+                                        workManager.getWorkInfosForUniqueWork(key.workName).get().any { !it.state.isFinished }
+                                )
+                                if (!legacy) store.transition(key, "account", pendingStates)
+                            }
+                        }
                     }
                 }
             }
+            operations.forEach { it.result.get() }
         }
     }
 
@@ -649,6 +732,7 @@ private fun enqueueChapter(
         .build()
     val work = OneTimeWorkRequestBuilder<ChapterDownloadWorker>()
         .setInputData(input)
+        .addTag(key.workName)
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
         .build()
     return workManager.enqueueUniqueWork(key.workName, policy, work)
@@ -761,7 +845,7 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             store.bindOrigin(key, origin)
             val initial = gatewayAtBoundary() ?: return Result.success()
             if (!store.transition(key, "running", pendingStates)) return Result.success()
-            val chapter = store.manifest(key)?.takeIf { it.pageCount > 0 } ?: initial.chapter(key.album, key.chapter)
+            val chapter = store.manifest(key)?.takeIf { it.pageCount > 0 } ?: initial.backgroundChapter(key.album, key.chapter)
                 .also { store.saveManifest(key, it) }
             val existing = store.pages(key)
             for (index in 0 until chapter.pageCount) {

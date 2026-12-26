@@ -348,3 +348,12 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
         .map(JString::into_raw)
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_setImageBudget(
+    _env: JNIEnv,
+    _receiver: JObject,
+    mib: jni::sys::jint,
+) {
+    crate::reader::resources::set_budget(mib);
+}

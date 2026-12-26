@@ -86,12 +86,10 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
 import kotlin.random.Random
 import org.json.JSONObject
 import androidx.compose.runtime.LaunchedEffect
@@ -161,7 +159,18 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     fun item(id: Long): CatalogItem? = itemIndex[id]
     private var generation = 0
     private var job: Job? = null
-    private val inFlightBrowse = mutableMapOf<Pair<CatalogQuery.Browse, Int>, Deferred<Result<CatalogPage>>>()
+    private var opening: Job? = null
+    private val browseRefreshes = mutableSetOf<Job>()
+
+    suspend fun openFromList(action: suspend () -> Unit) {
+        val owner = kotlin.coroutines.coroutineContext.job
+        opening = owner
+        try {
+            action()
+        } finally {
+            if (opening === owner) opening = null
+        }
+    }
     private var nextScrollFetchAt = 0L
     private var directoryLoadedAt: Long? = null
 
@@ -263,6 +272,9 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     private fun watchRefresh(request: CatalogQuery, number: Int, requestGeneration: Int) {
         if (request is CatalogQuery.Favorites) return
         scope.launch {
+            val owner = coroutineContext.job
+            if (requestGeneration != generation) return@launch
+            if (request is CatalogQuery.Browse) browseRefreshes.add(owner)
             try {
                 val fresh = gateway.refreshedList(request, number) ?: return@launch
                 if (requestGeneration == generation) replacePage(number, fresh)
@@ -270,8 +282,17 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 throw canceled
             } catch (_: Exception) {
                 // The visible page is still valid.
+            } finally {
+                browseRefreshes.remove(owner)
             }
         }
+    }
+
+    private fun cancelCurrentQuery() {
+        generation++
+        opening?.cancel()
+        job?.cancel()
+        browseRefreshes.toList().forEach { it.cancel() }
     }
 
     fun exitSearch() {
@@ -280,8 +301,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
             submit(browseQuery)
             return
         }
-        generation++
-        job?.cancel()
+        cancelCurrentQuery()
         gateway.releaseCovers(gateway.returnedCovers(this))
         query = saved.query
         resetPages()
@@ -303,8 +323,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 nextScrollFetchAt, gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
         } else if (filter is CatalogQuery.Browse) savedBrowse = null
         gateway.releaseCovers(gateway.returnedCovers(this))
-        generation++
-        job?.cancel()
+        cancelCurrentQuery()
         query = filter
         if (filter is CatalogQuery.Browse) browseQuery = filter
         gridState.requestScrollToItem(0)
@@ -314,29 +333,6 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         fetch()
     }
 
-    private suspend fun browsePage(request: CatalogQuery.Browse, page: Int): CatalogPage {
-        val key = request to page
-        val call = inFlightBrowse.getOrPut(key) {
-            scope.async(start = CoroutineStart.LAZY) {
-                try {
-                    Result.success(gateway.catalog(request, page))
-                } catch (canceled: CancellationException) {
-                    throw canceled
-                } catch (error: Exception) {
-                    Result.failure(error)
-                } finally {
-                    inFlightBrowse.remove(key)
-                }
-            }
-        }
-        return call.await().getOrThrow()
-    }
-
-    private suspend fun fetchPage(request: CatalogQuery, page: Int): CatalogPage {
-        if (request !is CatalogQuery.Browse) return gateway.catalog(request, page)
-        return browsePage(request, page)
-    }
-
     fun refreshRanking() {
         val request = query as? CatalogQuery.Weekly ?: return
         if (loading) return
@@ -344,6 +340,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
             fetch()
             return
         }
+        job?.cancel()
         val owner = ++generation
         job = scope.launch {
             try {
@@ -373,7 +370,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
             try {
                 do {
                     val number = page
-                    val result = fetchPage(request, number)
+                    val result = gateway.catalog(request, number)
                     if (generation != requestGeneration || number != page || !hasMore) return@launch
                     appendPage(number, result)
                     if (request is CatalogQuery.Favorites && number == 1 &&
@@ -427,7 +424,7 @@ internal fun pikaCatalogOrder(order: String?): String = when (order) {
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
     onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
-    openingAlbum: Long? = null, statusBarInset: Dp = 0.dp,
+    openingAlbum: Long? = null, statusBarInset: Dp = 0.dp, cancelWeeklyOpen: () -> Unit = {},
     onOpen: (Long, () -> Unit) -> Unit) {
     var showingPika by remember { mutableStateOf(false) }
     if(showingPika) PikaDiscover(gateway,{showingPika=false}) { id ->
@@ -440,7 +437,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     val browse = state.browseQuery
     val favorites = state.query as? CatalogQuery.Favorites
     if (weeklyControls != null) {
-        DiscoverWeeklyPanel(weeklyControls, gateway, canOpen, onOpen)
+        DiscoverWeeklyPanel(weeklyControls, gateway, canOpen, openingAlbum, cancelWeeklyOpen, onOpen)
     }
 
     val blurBackdrop = canBlurBackdrop && filterMenu != null
@@ -644,7 +641,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 CatalogGrid(
                     state, gateway, canOpen, columns = 4, autoLoad = true,
                     modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
-                    topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
+                    topPadding = topPadding, bottomPadding = bottomPadding, openingAlbum = openingAlbum, onOpen = onOpen,
                 )
             }.single().measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {

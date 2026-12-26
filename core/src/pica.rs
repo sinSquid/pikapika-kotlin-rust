@@ -193,10 +193,8 @@ fn save_image(
     }
     let info = image_info(tmp.path(), file, false)?;
     // Network transfers remain concurrent; bound peak memory during full-image validation.
-    static VALIDATION: Mutex<()> = Mutex::new(());
-    let _validation = VALIDATION
-        .lock()
-        .map_err(|_| Failure::Input("图片校验不可用"))?;
+    let pixels = info["width"].as_u64().unwrap_or(0) * info["height"].as_u64().unwrap_or(0);
+    let _validation = crate::reader::resources::ImageBudget::acquire(pixels.saturating_mul(12));
     let mut reader = image::ImageReader::open(tmp.path())?.with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(128 * 1024 * 1024);

@@ -10,6 +10,8 @@ internal object NativeCore {
         System.loadLibrary("jasmine_core")
     }
 
+    external fun setImageBudget(mebibytes: Int)
+
     external fun interfaceVersion(): Int
 
     external fun request(payload: String, size: PageSizeListener? = null): String?

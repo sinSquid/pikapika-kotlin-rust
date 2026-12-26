@@ -140,6 +140,7 @@ internal fun Discussion(
                 }
                 if (gateway.commentVersion(album, page) != version) return
                 pageRows[page] = parsed
+                pageRows.keys.filter { kotlin.math.abs(it - page) > 1 }.forEach { pageRows.remove(it) }
                 val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
                 val observedPageSize = if (page == 1 && number > 0) number else pageSize
                 val lastPage = data.optInt("pages").takeIf { it > 0 } ?: total?.let { pageCountFor(it, observedPageSize) }
@@ -156,6 +157,19 @@ internal fun Discussion(
             failed = true
         } finally {
             loading = false
+        }
+    }
+    var expanded by rememberSaveable(album, page) { mutableStateOf(longArrayOf()) }
+    LaunchedEffect(reopenThread, page, rows) {
+        val id = reopenThread ?: return@LaunchedEffect
+        if (rows.any { it.id == id }) {
+            if (id !in expanded) expanded += id
+            reopenThread = null
+        }
+    }
+    val threads = rows.filter { it.id in expanded }.associate { parent ->
+        parent.id to androidx.compose.runtime.key(parent.id) {
+            rememberReplies(gateway, album, parent.id, attempt)
         }
     }
     DetailPagedLayout(pagination = {
@@ -236,17 +250,34 @@ internal fun Discussion(
                     Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 else -> {
-                    items(rows, key = { "comment:${it.id}" }) { parent ->
-                        Spacer(Modifier.height(5.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        CommentThread(parent, gateway, album, page, attempt, account != null, sending, toast,
-                            reopenThread == parent.id, onExpanded = { reopenThread = null },
-                            onRefresh = { attempt++ }, onReply = { target ->
-                                reply = target
-                                replyThread = parent.id
-                                replyPage = page
-                                scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
-                            })
+                    rows.forEach { parent ->
+                        val thread = threads[parent.id]
+                        val respond: (CommentLine) -> Unit = { target ->
+                            reply = target
+                            replyThread = parent.id
+                            replyPage = page
+                            scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
+                        }
+                        item(key = "comment:${parent.id}") {
+                            Spacer(Modifier.height(5.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            CommentItem(parent, gateway, album, page, account != null, sending, toast, { attempt++ }, respond)
+                            if (thread != null || (parent.children ?: 0) > 0) {
+                                TextButton(onClick = {
+                                    expanded = if (thread == null) expanded + parent.id
+                                        else expanded.filterNot { it == parent.id }.toLongArray()
+                                }) { Text(if (thread != null) "收起回复" else "查看 ${parent.children} 条回复") }
+                            }
+                        }
+                        if (thread != null) {
+                            items(thread.rows, key = { "reply:${parent.id}:${it.id}" }) { child ->
+                                Column(Modifier.padding(start = 12.dp)) {
+                                    CommentItem(child, gateway, album, page, account != null, sending, toast,
+                                        { thread.retry++ }, respond)
+                                }
+                            }
+                            item(key = "replies:${parent.id}") { ReplyNavigation(thread) }
+                        }
                     }
                 }
             }
@@ -279,60 +310,52 @@ private fun parseComments(data: JSONObject): List<CommentLine> {
     }
 }
 
-@Composable
-private fun CommentThread(
-    parent: CommentLine, gateway: ReaderGateway, album: Long, sourcePage: Int, revision: Int,
-    signedIn: Boolean, sending: Boolean, toast: JasmineToastState, reopen: Boolean, onExpanded: () -> Unit,
-    onRefresh: () -> Unit, onReply: (CommentLine) -> Unit,
-) {
-    var expanded by rememberSaveable(parent.id) { mutableStateOf(false) }
-    var page by rememberSaveable(parent.id) { mutableIntStateOf(1) }
-    var replies by remember(parent.id) { mutableStateOf(emptyList<CommentLine>()) }
-    var pages by remember(parent.id) { mutableIntStateOf(1) }
-    var retry by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(reopen) {
-        if (reopen) {
-            expanded = true
-            onExpanded()
-        }
+private class Replies {
+    var page by mutableIntStateOf(1)
+    var pages by mutableIntStateOf(1)
+    var rows by mutableStateOf(emptyList<CommentLine>())
+    var retry by mutableIntStateOf(0)
+    var loading by mutableStateOf(true)
+    var failed by mutableStateOf(false)
+
+    fun select(number: Int) {
+        rows = emptyList()
+        page = number
     }
-    LaunchedEffect(gateway, parent.id, page, revision, expanded, retry) {
-        if (!expanded) return@LaunchedEffect
-        loading = true
-        failed = false
+}
+
+@Composable
+private fun rememberReplies(gateway: ReaderGateway, album: Long, parent: Long, revision: Int): Replies {
+    val state = remember(gateway, album, parent) { Replies() }
+    val page = state.page
+    LaunchedEffect(state, page, revision, state.retry) {
+        state.loading = true
+        state.failed = false
         try {
-            val data = gateway.commentReplies(album, parent.id, page)
+            val data = gateway.commentReplies(album, parent, page)
             val parsed = withContext(Dispatchers.Default) { parseComments(data) }
-            pages = data.optInt("pages", 1).coerceAtLeast(1)
-            if (page > pages) page = pages else replies = parsed
+            state.pages = data.optInt("pages", 1).coerceAtLeast(1)
+            if (page > state.pages) state.select(state.pages) else state.rows = parsed
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            failed = true
+            state.failed = true
         } finally {
-            loading = false
+            state.loading = false
         }
     }
-    CommentItem(parent, gateway, album, sourcePage, signedIn, sending, toast, onRefresh, onReply)
-    if (expanded || (parent.children ?: 0) > 0) {
-        TextButton(onClick = { expanded = !expanded }) {
-            Text(if (expanded) "收起回复" else "查看 ${parent.children} 条回复")
-        }
-    }
-    if (expanded) Column(Modifier.padding(start = 12.dp)) {
-        for (child in replies) androidx.compose.runtime.key(child.id) {
-            CommentItem(child, gateway, album, sourcePage, signedIn, sending, toast, { retry++ }, onReply)
-        }
-        when {
-            loading -> JasmineLoadingDots("正在加载回复")
-            failed -> JasmineRetryIcon("回复加载失败，点击重试") { retry++ }
-            pages > 1 -> Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(enabled = page > 1, onClick = { replies = emptyList(); page-- }) { Text("上一页") }
-                Text("$page / $pages")
-                TextButton(enabled = page < pages, onClick = { replies = emptyList(); page++ }) { Text("下一页") }
-            }
+    return state
+}
+
+@Composable
+private fun ReplyNavigation(state: Replies) {
+    when {
+        state.loading -> JasmineLoadingDots("正在加载回复")
+        state.failed -> JasmineRetryIcon("回复加载失败，点击重试") { state.retry++ }
+        state.pages > 1 -> Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(enabled = state.page > 1, onClick = { state.select(state.page - 1) }) { Text("上一页") }
+            Text("${state.page} / ${state.pages}")
+            TextButton(enabled = state.page < state.pages, onClick = { state.select(state.page + 1) }) { Text("下一页") }
         }
     }
 }

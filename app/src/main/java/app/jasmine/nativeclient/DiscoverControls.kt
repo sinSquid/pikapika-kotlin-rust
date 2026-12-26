@@ -86,9 +86,7 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
     }
 
     private fun applyOptions(options: JSONObject) {
-        val newWeeks = weekPairs(options, "categories", "time")
-        val newTopics = weekPairs(options, "type", "title")
-        check(newWeeks.isNotEmpty() && newTopics.isNotEmpty())
+        val (newWeeks, newTopics) = weeklyOptions(options)
         val selectedWeek = week.ifBlank { PikaApplication.listPreference("ranking_period").orEmpty() }.takeIf { id -> newWeeks.any { it.first == id } } ?: newWeeks.first().first
         val selectedTopic = topic.takeIf { id -> newTopics.any { it.first == id } } ?: newTopics.first().first
         weeks = newWeeks
@@ -116,11 +114,19 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
     }
 }
 
+internal fun weeklyOptions(options: JSONObject): Pair<List<Pair<String, String>>, List<Pair<String, String>>> {
+    val weeks = weekPairs(options, "categories", "time")
+    val topics = weekPairs(options, "type", "title")
+    require(weeks.isNotEmpty() && topics.isNotEmpty())
+    return weeks to topics
+}
+
 private fun weekPairs(data: JSONObject, key: String, label: String): List<Pair<String, String>> {
     val items = data.optJSONArray(key) ?: return emptyList()
     return List(items.length()) { index ->
         val item = items.getJSONObject(index)
         val id = item.getString("id")
+        require(!item.isNull("id") && id.isNotBlank())
         val title = item.optString(label, id)
         val displayTitle = if (key == "type" && id == "hanman" && (item.isNull(label) || title.isBlank())) {
             "韩漫"
@@ -186,11 +192,14 @@ internal fun DiscoverWeeklyPanel(
     state: DiscoverWeeklyState,
     gateway: ReaderGateway,
     canOpen: Boolean,
+    openingAlbum: Long?,
+    cancelOpen: () -> Unit,
     onOpen: (Long, () -> Unit) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     JasmineModal(
         onDismissRequest = state::close,
+        onStartHide = cancelOpen,
         visible = state.isOpen,
         layout = ModalLayout(
             width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.90f),
@@ -225,7 +234,7 @@ internal fun DiscoverWeeklyPanel(
                 if (state.topics.size > 1) DiscoverWeeklySelect("类型", state.topics, state.topic, state::selectTopic)
                 CatalogGrid(
                     state = catalog, gateway = gateway, canOpen = canOpen && state.isOpen,
-                    columns = 3, autoLoad = true, horizontalPadding = 0.dp,
+                    columns = 3, autoLoad = true, openingAlbum = openingAlbum, horizontalPadding = 0.dp,
                     modifier = Modifier.weight(1f).padding(top = 6.dp), onOpen = onOpen,
                 )
             }

@@ -97,10 +97,15 @@ internal class EntryImageFailure(cause: Exception) : Exception(cause)
 
 private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 
+internal class AuthorLists(val scope: kotlinx.coroutines.CoroutineScope) {
+    val entries = mutableMapOf<String, Pair<CatalogState, LazyListState>>()
+}
+
 @Composable
 internal fun AlbumScreen(
     album: Album,
     observing: Boolean,
+    authorLists: AuthorLists,
     onRelated: (CatalogItem) -> Unit,
     progress: ReadingProgress,
     toast: JasmineToastState,
@@ -118,6 +123,7 @@ internal fun AlbumScreen(
     onFavorite: () -> Unit,
     onMove: () -> Unit,
     onSearchTerm: (String, Int) -> Unit,
+    likes: LikeRequests,
     onLikeSynced: (Boolean,Long) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -156,7 +162,7 @@ internal fun AlbumScreen(
     var commentPageSize by rememberSaveable(album.id) { mutableStateOf(10) }
     var commentPageCount by rememberSaveable(album.id) { mutableStateOf(1) }
     var posting by remember(album.id) { mutableStateOf(false) }
-    val like = rememberLikeAction(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
+    val like = likes.action(album, gateway, enabled && !posting && account != null, toast, onLikeSynced)
     val tabsIndex = if (album.description.isBlank()) 1 else 2
     LaunchedEffect(progress,account?.uid,album.id,album.chapters) {
         try { progress.catalog(account?.uid,album) }
@@ -176,11 +182,13 @@ internal fun AlbumScreen(
     var marking by remember { mutableStateOf(false) }
     var chapterMenu by remember { mutableStateOf<ChapterLink?>(null) }
     val recordsById = remember(chapterRecords) { chapterRecords.associateBy { it.chapter } }
-    val filtered = album.chapters.filter { when(readFilter) {
-        "未读" -> recordsById[it.id]?.read != true
-        "已读" -> recordsById[it.id]?.read == true
-        else -> true
-    } }
+    val filtered = remember(album.chapters, recordsById, readFilter) {
+        when (readFilter) {
+            "未读" -> album.chapters.filter { recordsById[it.id]?.read != true }
+            "已读" -> album.chapters.filter { recordsById[it.id]?.read == true }
+            else -> album.chapters
+        }
+    }
     val totalPages = pageCountFor(filtered.size, chapterPageSize)
     val page = chapterPage.coerceIn(1, totalPages)
     val start = (page - 1) * chapterPageSize
@@ -401,15 +409,14 @@ internal fun AlbumScreen(
             }
         }
     }
-    val authorLists = remember(gateway, album.id) { mutableMapOf<String, Pair<CatalogState, LazyListState>>() }
     var selectedAuthor by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
     if (detailTab >= 2) {
         val author = if (detailTab == 2) {
             selectedAuthor?.takeIf { it in album.authors } ?: album.authors.firstOrNull()
         } else null
         val entry = author?.let { name ->
-            authorLists.getOrPut(name) {
-                CatalogState(gateway, scope, CatalogQuery.Search(name, 2, "ua"),
+            authorLists.entries.getOrPut(name) {
+                CatalogState(gateway, authorLists.scope, CatalogQuery.Search(name, 2, "ua"),
                     onError = { toast.show(it, ToastTone.Failure) }, onSearch = {}) to LazyListState()
             }
         }
@@ -580,7 +587,7 @@ internal fun AlbumScreen(
                 items(chapters,key={it.id}) { chapter ->
                     Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 1.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            ChapterCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
+                            JasmineCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
                                 selectedIds = if (checked) selectedIds + chapter.id
                                     else selectedIds.filterNot { it == chapter.id }.toLongArray()
                             }
@@ -594,14 +601,14 @@ internal fun AlbumScreen(
                                 Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
                                     stateDescription = when {
                                         record?.read == true -> "已读"
-                                        record != null -> "阅读中"
+                                        record != null && !record.explicitlyUnread -> "阅读中"
                                         else -> "未读"
                                     }
                                 }, verticalAlignment = Alignment.CenterVertically) {
                                     Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                                         if (record?.read == true) JasmineIcon(JasmineGlyph.Check, Modifier.size(14.dp),
                                             LocalActionIconColors.current.read)
-                                        else if (record != null) Box(Modifier.size(6.dp)
+                                        else if (record != null && !record.explicitlyUnread) Box(Modifier.size(6.dp)
                                             .background(colors.primary, androidx.compose.foundation.shape.CircleShape))
                                     }
                                     Text(chapter.title, Modifier.weight(1f), style = detailChapterTextStyle(),
@@ -609,8 +616,8 @@ internal fun AlbumScreen(
                                 }
                             }
                             val submitting = downloading(chapter.id)
-                            AlbumActionIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled && !submitting,
-                                LocalActionIconColors.current.download, waiting = submitting, iconSize = 20.dp) {
+                            AlbumDownloadIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled && !submitting,
+                                waiting = submitting) {
                                 onDownload(chapter)
                             }
                         }
@@ -644,11 +651,11 @@ private fun AlbumSearchTerms(
 
 @Composable
 private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0,
-    iconSize: androidx.compose.ui.unit.Dp = 20.dp, onClick: () -> Unit) {
+    iconSize: androidx.compose.ui.unit.Dp = 20.dp, waiting: Boolean = false, onClick: () -> Unit) {
     val colors = LocalActionIconColors.current
     AlbumActionIcon(icon, description, enabled,
         if (icon == JasmineGlyph.DownloadBatch) colors.downloadBatch else colors.download,
-        count = count, iconSize = iconSize, onClick = onClick)
+        count = count, iconSize = iconSize, waiting = waiting, onClick = onClick)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -667,7 +674,7 @@ internal fun AlbumActionIcon(
         IconButton(onClick = onClick, enabled = enabled,
             modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
             if (waiting && loadingHasWaited(150)) {
-                JasmineLoadingDots("正在$description")
+                JasmineLoadingDots("正在$description", delayMillis = 0)
             } else {
                 BadgedBox(badge = { if (count > 0) Badge { Text(count.toString()) } }) {
                     val base = if (enabled && emphasized) Modifier.size(32.dp)
@@ -683,7 +690,7 @@ internal fun AlbumActionIcon(
 }
 
 @Composable
-private fun ChapterCheckbox(checked: Boolean, enabled: Boolean, description: String, onChecked: (Boolean) -> Unit) {
+internal fun JasmineCheckbox(checked: Boolean, enabled: Boolean, description: String, onChecked: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

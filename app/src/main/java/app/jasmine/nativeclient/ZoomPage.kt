@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -44,39 +45,58 @@ private data class Tile(val source: IntRect, val image: ImageBitmap)
 
 private data class ImageTransform(val scale: Float, val topLeft: Offset)
 
+internal data class ZoomSnapshot(
+    val viewport: IntSize, val originalSize: IntSize, val base: Float, val scale: Float, val origin: Offset,
+    val pinched: Boolean, val imageWidth: Int,
+)
+
 internal class ReaderZoom(
     val page: ReaderPage,
     val index: Int,
     val viewport: IntSize,
     private val initialScale: Float,
     initialOrigin: Offset,
+    fromPinch: Boolean,
+    private val imageWidth: Int,
 ) {
+    var pinched = fromPinch
+        private set
     private var transform by mutableStateOf(ImageTransform(initialScale, initialOrigin))
     val scale: Float get() = transform.scale
     val topLeft: Offset get() = transform.topLeft
 
-    fun resized(size: IntSize, fit: Boolean): ReaderZoom {
-        if (size == viewport || size.height <= 0) return this
-        val base = if (fit) minOf(size.width.toFloat() / page.width, size.height.toFloat() / page.height)
-            else size.width.toFloat() / page.width
+    fun resized(size: IntSize, fit: Boolean, width: Int): ReaderZoom {
+        if ((size == viewport && width == imageWidth) || size.height <= 0) return this
+        val base = if (fit) minOf(width.toFloat() / page.width, size.height.toFloat() / page.height)
+            else width.toFloat() / page.width
         val center = Offset(size.width / 2f, size.height / 2f)
         val oldCenter = Offset(viewport.width / 2f, viewport.height / 2f)
         val origin = center + (topLeft - oldCenter) * (base / initialScale)
-        return ReaderZoom(page, index, size, base, origin).also {
+        return ReaderZoom(page, index, size, base, origin, pinched, width).also {
             it.transform = ImageTransform(scale * base / initialScale, origin)
             it.apply(center, Offset.Zero, 1f)
         }
     }
 
-    fun refreshed(next: ReaderPage, nextIndex: Int): ReaderZoom {
-        val ratio = minOf(page.width.toFloat() / next.width, page.height.toFloat() / next.height)
-        val replacement = ReaderZoom(next, nextIndex, viewport, initialScale * ratio, topLeft)
-        replacement.transform = ImageTransform(scale * ratio, topLeft)
-        replacement.apply(Offset(viewport.width / 2f, viewport.height / 2f), Offset.Zero, 1f)
-        return replacement
+    fun snapshot() = ZoomSnapshot(viewport, IntSize(page.width, page.height), initialScale, scale, topLeft, pinched, imageWidth)
+
+    companion object {
+        fun restore(saved: ZoomSnapshot, page: ReaderPage, index: Int): ReaderZoom {
+            val ratio = minOf(saved.originalSize.width.toFloat() / page.width, saved.originalSize.height.toFloat() / page.height)
+            return ReaderZoom(page, index, saved.viewport, saved.base * ratio, saved.origin, saved.pinched, saved.imageWidth).also {
+                it.transform = ImageTransform(saved.scale * ratio, saved.origin)
+                it.apply(Offset.Zero, Offset.Zero, 1f)
+            }
+        }
     }
 
-    fun apply(anchor: Offset, pan: Offset, factor: Float): Boolean {
+    fun restoreScale(start: Float, fraction: Float) {
+        val center = Offset(viewport.width / 2f, viewport.height / 2f)
+        apply(center, Offset.Zero, (initialScale + (start - initialScale) * fraction) / scale)
+    }
+
+    fun apply(anchor: Offset, pan: Offset, factor: Float, pinch: Boolean = false): Boolean {
+        if (pinch && factor != 1f) pinched = true
         val next = (scale * factor).coerceIn(initialScale, initialScale * 8f)
         if (next <= initialScale * 1.001f) return false
         val origin = anchor + (topLeft - anchor) * (next / scale) + pan
@@ -118,7 +138,7 @@ internal fun ZoomedReaderPage(
     zoom: ReaderZoom,
     modifier: Modifier,
     onTap: (Offset) -> Unit,
-    doubleTap: Boolean, onReset: () -> Unit,
+    disablePinch: Boolean, doubleTap: Boolean, onReset: () -> Unit,
 ) {
     val page = zoom.page
     val scale = zoom.scale
@@ -141,9 +161,13 @@ internal fun ZoomedReaderPage(
     Canvas(
         modifier.clipToBounds()
             .pointerInput(zoom, doubleTap) { detectTapGestures(onTap = onTap, onDoubleTap = if (doubleTap) ({ onReset() }) else null) }
-            .pointerInput(zoom) {
-                detectTransformGestures { anchor, pan, factor, _ ->
-                    if (!zoom.apply(anchor, pan, factor)) onReset()
+            .pointerInput(zoom, disablePinch) {
+                if (disablePinch) {
+                    detectDragGestures { change, pan -> zoom.apply(change.position, pan, 1f) }
+                } else {
+                    detectTransformGestures { anchor, pan, factor, _ ->
+                        if (!zoom.apply(anchor, pan, factor, pinch = true)) onReset()
+                    }
                 }
             },
     ) {

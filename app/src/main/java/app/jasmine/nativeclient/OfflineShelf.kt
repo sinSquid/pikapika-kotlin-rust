@@ -182,7 +182,7 @@ internal fun OfflineShelf(
                 }
                 val record = albumRecords[chapter.key.chapter]
                 val reading = when {
-                    record == null -> "未读"
+                    record == null || record.explicitlyUnread -> "未读"
                     record.read -> "已读"
                     else -> "阅读中"
                 }

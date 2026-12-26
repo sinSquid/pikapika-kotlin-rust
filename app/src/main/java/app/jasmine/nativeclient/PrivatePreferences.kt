@@ -38,7 +38,7 @@ internal class PrivatePreferences(context: Context) {
 
     // A successful explicit login gets a fresh key. This also recovers from a
     // permanently invalidated key without disturbing other encrypted preferences.
-    fun replaceAccount(value: String?) {
+    fun replaceAccount(value: String?, remembered: RememberedLogin? = null) {
         val name = AccountSession.key
         val previous = try { preferences.getString(name, null) } catch (_: ClassCastException) { null }
         val oldAlias = previous?.split(':')?.takeIf { it.size == 3 }?.firstOrNull()?.let {
@@ -48,6 +48,15 @@ internal class PrivatePreferences(context: Context) {
         if (value == null) edit.remove(name) else {
             val id = java.util.UUID.randomUUID().toString()
             edit.putString(name, id + ":" + encrypt(name, value, createKey(accountAlias(id))))
+        }
+        if (remembered != null) {
+            val key = writeKey()
+            edit.putString(RememberedLogin.key, encrypt(RememberedLogin.key, remembered.encode(), key))
+            edit.putString(RememberedLogin.allowed, encrypt(RememberedLogin.allowed, "true", key))
+        } else {
+            // Signing out only revokes automatic login. Forgetting is an explicit action.
+            if (value != null) edit.remove(RememberedLogin.key)
+            edit.remove(RememberedLogin.allowed)
         }
         check(edit.commit())
         if (oldAlias != null) runCatching { keyStore().deleteEntry(oldAlias) }

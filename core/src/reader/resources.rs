@@ -23,28 +23,43 @@ pub(super) fn authenticated_transport(
     Ok(client)
 }
 
-const BUDGET: u64 = 96 * 1024 * 1024;
-static PIXELS: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+const BUDGET: u64 = 64 * 1024 * 1024;
+struct PixelUsage {
+    used: u64,
+    limit: u64,
+}
+static PIXELS: (Mutex<PixelUsage>, Condvar) = (
+    Mutex::new(PixelUsage { used: 0, limit: BUDGET }),
+    Condvar::new(),
+);
 
-pub(super) struct ImageBudget(u64);
+#[cfg(target_os = "android")]
+pub(crate) fn set_budget(mib: i32) {
+    if matches!(mib, 64 | 96 | 128) {
+        let mut usage = PIXELS.0.lock().unwrap_or_else(|e| e.into_inner());
+        usage.limit = mib as u64 * 1024 * 1024;
+        PIXELS.1.notify_all();
+    }
+}
+
+pub(crate) struct ImageBudget(u64);
 
 impl ImageBudget {
     pub fn acquire(estimated: u64) -> Self {
         // An image larger than the budget runs alone. Existing maximum dimensions still apply.
-        let charge = estimated.min(BUDGET);
-        let mut used = PIXELS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *used + charge > BUDGET {
-            used = PIXELS.1.wait(used).unwrap_or_else(|e| e.into_inner());
+        let mut usage = PIXELS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while usage.used > 0 && estimated > usage.limit.saturating_sub(usage.used) {
+            usage = PIXELS.1.wait(usage).unwrap_or_else(|e| e.into_inner());
         }
-        *used += charge;
-        Self(charge)
+        usage.used += estimated;
+        Self(estimated)
     }
 }
 
 impl Drop for ImageBudget {
     fn drop(&mut self) {
-        let mut used = PIXELS.0.lock().unwrap_or_else(|e| e.into_inner());
-        *used -= self.0;
+        let mut usage = PIXELS.0.lock().unwrap_or_else(|e| e.into_inner());
+        usage.used -= self.0;
         PIXELS.1.notify_all();
     }
 }

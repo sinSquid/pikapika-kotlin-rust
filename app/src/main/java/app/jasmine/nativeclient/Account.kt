@@ -36,6 +36,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.clickable
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,10 +86,31 @@ internal class AccountSession private constructor(val uid: Long, val username: S
 }
 
 @Composable
+private fun AccountStatus(session: AccountSession, status: LoginStatus) {
+    val colors = MaterialTheme.colorScheme
+    val palette = LocalJasmineColors.current.status
+    val expired = status == LoginStatus.Expired
+    val tint = when {
+        expired -> palette.failure
+        status == LoginStatus.Authenticated -> palette.success
+        else -> colors.onSurfaceVariant
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        JasmineIcon(JasmineGlyph.Account, Modifier.size(18.dp), colors.onSurfaceVariant)
+        Text(session.username, Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (status == LoginStatus.Checking) JasmineLoadingDots("正在校验")
+        else Text(status.label, color = tint, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
 internal fun AccountDialog(
     session: AccountSession?,
+    status: LoginStatus,
+    route: String,
     onClose: () -> Unit,
-    login: suspend (String, String) -> Unit,
+    login: suspend (String, String, Boolean, AccountSession?) -> Unit,
     logout: suspend () -> Unit,
     reauthenticate: Boolean = false,
     gateway: ReaderGateway,
@@ -95,12 +119,27 @@ internal fun AccountDialog(
         mutableStateOf(if (reauthenticate) session?.payload?.optString("login_account").orEmpty() else "")
     }
     var password by remember { mutableStateOf("") }
-    var switching by remember(session, reauthenticate) { mutableStateOf(session == null || reauthenticate) }
+    var switching by remember { mutableStateOf(session == null || reauthenticate) }
+    var verifying by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf<RememberedLogin?>(null) }
+    var keep by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(true) }
     val toast = remember { JasmineToastState() }
-    var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    val canLogin = !busy && username.isNotBlank() && password.isNotEmpty()
+    LaunchedEffect(session, route) {
+        saved = try {
+            SessionVault.remembered(route, session)
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (_: Exception) {
+            toast.show("已记住的账号读取失败，请手动登录", ToastTone.Failure)
+            null
+        }
+        keep = saved != null
+        if (switching) saved?.let { username = it.username; password = it.password }
+        busy = false
+    }
 
     fun request(failureMessage: String, action: suspend () -> Unit) {
         if (busy) return
@@ -108,7 +147,6 @@ internal fun AccountDialog(
         scope.launch {
             try {
                 action()
-                password = ""
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
@@ -118,17 +156,33 @@ internal fun AccountDialog(
             }
         }
     }
-
+    val canLogin = !busy && username.isNotBlank() && password.isNotEmpty()
     fun submit() {
-        if (canLogin) request("登录失败，请检查账号、密码或网络。") { login(username, password) }
+        if (canLogin) request("登录失败，请检查账号、密码或网络。") {
+            login(username, password, keep, session.takeIf { verifying })
+            password = ""
+        }
     }
-
+    fun toggle(enabled: Boolean) {
+        if (!enabled && saved != null) {
+            request("清除已记住的账号失败") {
+                SessionVault.forget()
+                if (password == saved?.password) password = ""
+                saved = null
+                keep = false
+            }
+        } else {
+            keep = enabled
+            if (!switching && session != null) {
+                verifying = enabled
+                username = session.payload.optString("login_account")
+                password = ""
+            }
+        }
+    }
     JasmineModal(
         layout = ModalLayout(width = ModalSize.Fraction(0.85f), maxWidth = null, contentPadding = PaddingValues(20.dp)),
-        onDismissRequest = onClose,
-        dismissEnabled = !busy,
-        scrollBody = true,
-        contentSpacing = 16.dp,
+        onDismissRequest = onClose, dismissEnabled = !busy, scrollBody = true, contentSpacing = 16.dp,
         header = {
             Text(if (switching) "账号登录" else "Pika 账号", Modifier.semantics { heading() },
                 fontSize = 18.sp, fontWeight = FontWeight.Medium)
@@ -137,17 +191,20 @@ internal fun AccountDialog(
         footer = {
             Column(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val button = Modifier.fillMaxWidth()
-                if (switching) {
-                    SettingsGlassButton("登录", busy, "正在登录", canLogin, button, accented = true, onClick = ::submit)
-                    if (session != null) {
-                        TextButton(enabled = !busy, onClick = {
-                            username = ""
-                            password = ""
-                            switching = false
-                        }) { Text("取消切换") }
-                    }
+                if (switching || verifying) {
+                    SettingsGlassButton(if (verifying) "验证并保存" else "登录", busy, "正在登录", canLogin,
+                        button, accented = true, onClick = ::submit)
+                    if (session != null) TextButton(enabled = !busy, onClick = {
+                        username = ""
+                        password = ""
+                        keep = saved != null
+                        verifying = false
+                        switching = false
+                    }) { Text(if (verifying) "取消" else "取消切换") }
                 } else {
                     SettingsGlassButton("切换账号", false, "切换账号", !busy, button, accented = true) {
+                        username = ""
+                        password = ""
                         switching = true
                     }
                     TextButton(enabled = !busy, onClick = {
@@ -158,20 +215,17 @@ internal fun AccountDialog(
         },
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (session != null) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    JasmineIcon(JasmineGlyph.Account, Modifier.size(18.dp), colors.onSurfaceVariant)
-                    Text(session.username, fontSize = 16.sp, fontWeight = FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+            if (session != null) AccountStatus(session, status)
+            if (switching) LoginField("用户名", username, {
+                if (it != username && password == saved?.password) password = ""
+                username = it
+            }, !busy, false, ::submit)
+            if (switching || verifying) LoginField("密码", password, { password = it }, !busy, true, ::submit)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                JasmineCheckbox(keep, !busy, "记住密码", ::toggle)
+                Text("记住密码", Modifier.clickable(enabled = !busy) { toggle(!keep) }.padding(vertical = 12.dp))
             }
-            if (switching) {
-                LoginField("用户名", username, { username = it }, !busy, false, ::submit)
-                LoginField("密码", password, { password = it }, !busy, true, ::submit)
-                PikaAccountRecovery(gateway)
-            } else {
-                PikaProfile(gateway)
-            }
+            if (switching) PikaAccountRecovery(gateway) else if (!verifying) PikaProfile(gateway)
         }
     }
 }
